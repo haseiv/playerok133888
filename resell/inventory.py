@@ -15,12 +15,13 @@ from PIL import Image, ImageOps
 
 from crypto import decrypt, encrypt
 
-from .funpay import clean
-from .pricing import ResellError, integer
+from .validation import clean
+from .pricing import DEFAULT_PRICE, ResellError, integer
 from .storage import audit, now
 
 
 MAX_FILE = 10 * 1024 * 1024
+MAX_ARCHIVE = 20 * 1024 * 1024
 MAX_BUNDLE = 40 * 1024 * 1024
 MAX_PIXELS = 16_000_000
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
@@ -69,9 +70,9 @@ def image_bytes(data):
     return out.getvalue()
 
 
-def archive_entries(data, limit=500):
-    if not 0 < len(data) <= MAX_FILE:
-        raise ResellError("ZIP должен занимать до 10 МБ.")
+def archive_entries(data, limit=500, *, keep_path=False):
+    if not 0 < len(data) <= MAX_ARCHIVE:
+        raise ResellError("ZIP должен занимать до 20 МБ.")
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             members = archive.infolist()
@@ -79,18 +80,23 @@ def archive_entries(data, limit=500):
                 raise ResellError("Слишком много файлов или слишком большой распакованный ZIP.")
             seen = set()
             for item in members:
-                if ("\\" in item.filename or ":" in item.filename or
+                if ("\x00" in item.orig_filename or "\\" in item.filename or ":" in item.filename or
                         item.filename.startswith("/") or re.search(r"[\x00-\x1f]", item.filename) or
-                        ".." in PurePosixPath(item.filename).parts or item.flag_bits & 1 or
-                        stat.S_ISLNK(item.external_attr >> 16)):
+                        item.flag_bits & 1 or stat.S_ISLNK(item.external_attr >> 16)):
                     raise ResellError("ZIP содержит недопустимый путь, ссылку или пароль.")
+                name = item.filename.removesuffix("/")
+                if len(name) > 240:
+                    raise ResellError("Путь файла внутри ZIP слишком длинный.")
+                parts = [safe_name(part) for part in name.split("/")]
                 if item.is_dir():
                     continue
-                path = item.filename.casefold()
+                path = "/".join(parts).casefold()
                 if path in seen or item.file_size > MAX_FILE:
                     raise ResellError("Файл слишком большой или имя повторяется внутри ZIP.")
                 seen.add(path)
-                yield safe_name(PurePosixPath(item.filename).name), archive.read(item)
+                yield ("/".join(parts) if keep_path else parts[-1]), archive.read(item)
+    except ResellError:
+        raise
     except (RuntimeError, ValueError, OSError, zipfile.BadZipFile, NotImplementedError):
         raise ResellError("Не удалось безопасно прочитать ZIP.") from None
 
@@ -157,14 +163,14 @@ class InventoryManager:
             raise ResellError("Исполняемый файл недопустим.")
 
     @staticmethod
-    def insert(db, purchase, cost, price, license_type, payload, kind, filename, digest):
-        if db.execute("SELECT 1 FROM rm_stock WHERE hash=?", (digest,)).fetchone():
-            raise ResellError("Такой файл или ключ уже есть на складе.")
-        sku = f"RM-{purchase:06d}"
-        db.execute("INSERT INTO rm_stock VALUES (?,?,?,?,?,?,?,?,?,?)",
-                   (sku, purchase, cost, price, license_type, payload, kind, filename, digest, now()))
-        db.execute("INSERT INTO rm_price(sku,new,created) VALUES (?,?,?)", (sku, price, now()))
-        return sku
+    def insert(db, sku, source, cost, license_type, payload, kind, filename, digest):
+        db.execute("""INSERT INTO rm_stock(sku,source,cost,price,license_type,payload,
+                                           payload_kind,filename,hash,created)
+                      VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                   (sku, json.dumps(source, ensure_ascii=False), cost, DEFAULT_PRICE,
+                    license_type, payload, kind, filename, digest, now()))
+        db.execute("INSERT INTO rm_price(sku,new,created) VALUES (?,?,?)",
+                   (sku, DEFAULT_PRICE, now()))
 
     def image_upload(self, data, name, sku=None, slot=None):
         # Resolve all names and validate everything before updating any rows.
@@ -178,11 +184,11 @@ class InventoryManager:
             files = [(name, data)]
         with self.database.session() as db:
             rows = db.execute("""
-                SELECT s.sku, p.snapshot FROM rm_stock s JOIN rm_purchase p ON p.id=s.purchase
+                SELECT sku, source FROM rm_stock
             """).fetchall()
         names = {}
         for row in rows:
-            title = json.loads(row["snapshot"])["title"].casefold()
+            title = json.loads(row["source"])["title"].casefold()
             names.setdefault(title, set()).add(row["sku"])
             names.setdefault(row["sku"].casefold(), set()).add(row["sku"])
 

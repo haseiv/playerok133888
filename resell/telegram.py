@@ -1,8 +1,10 @@
 import asyncio
+import csv
 import io
 import json
 import logging
 import sqlite3
+import zipfile
 
 from aiogram import F
 from aiogram.exceptions import TelegramBadRequest
@@ -10,39 +12,35 @@ from aiogram.filters import Command
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
-from .analytics import PERIODS, csv_bytes
-from .funpay import record_balance, reference
-from .inventory import MAX_FILE, unseal
+from .analytics import PERIODS
+from .inventory import MAX_ARCHIVE, MAX_FILE
 from .listings import CARD_SQL, get_card
-from .market import dry_catalog
-from .pricing import AMOUNTS, PricingEngine, ResellError, integer, rub
-from .storage import settings
+from .pricing import ResellError, rub
+from .validation import reference
 
 
 LOG = logging.getLogger(__name__)
 PAGE = 7
-SECTIONS = {
-    "market": "🔍 Анализ рынка", "found": "📋 Найденные товары", "buy": "🛒 Закупки",
-    "stock": "📦 Склад", "ai": "✨ AI-генератор карточек", "images": "🖼 Изображения",
-    "listing": "🏷 Объявления", "orders": "🧾 Заказы", "finance": "💰 Финансы",
-    "settings": "⚙️ Настройки", "stop": "🛑 Аварийная остановка",
-}
+SECTIONS = (
+    ("Импорт товаров", "in_import"), ("Генерация карточек", "generate"),
+    ("Загрузка изображений", "in_images"), ("Массовое изменение цен", "in_prices"),
+    ("Очередь публикации", "queue"), ("Склад", "stock"),
+    ("Заказы", "orders"), ("Статистика", "stats"),
+)
 PROMPTS = {
-    "import": "Пришлите JSON-массив предложений или загрузите документ .json. Пример в docs/resell.md.",
-    "settings": 'Пришлите настройки JSON. Пример { "budget": 200, "max_cost": 2, "target": 100 }. Суммы в рублях, ставки в базисных пунктах (100 = 1%).',
-    "balance": 'Введите подтверждённый баланс в рублях. Пример { "platform": "funpay", "amount": 200 }.',
-    "approve": 'Сверьте продавца, лицензию, наличие, полную цену и баланс на FunPay. Если всё верно, пришлите { "total": 2, "balance": 200, "confirm": true }. Оплачивайте на FunPay только после ответа о резервировании.',
-    "finish": 'Пришлите JSON на основе реально оплаченной сделки { "order": "ID_ЧЕКА", "receipt": "Подтверждение сделки", "actual": 2, "key": "КЛЮЧ" }. Для файла уберите key и используйте JSON как подпись к документу. JSON без файла и ключа сохраняет один чек.',
-    "cancel": 'Убедитесь, что оплаты не было. Пришлите { "no_payment": true } для отмены резерва.',
-    "ai": 'Пришлите {"skus":["RM-000001","RM-000002"]} для генерации выбранных карточек.',
-    "image": 'Загрузите PNG, JPEG, WebP или ZIP как документ. Имена RM-000001.jpg или RM-000001__2.jpg (замена слота 2). Можно указать caption RM-000001__2. Для фото без имени обязательна подпись с SKU.',
-    "price": 'Укажите новые цены в рублях. Пример { "RM-000001": 99, "RM-000002": 120 }.',
-    "bind": 'Укажите ссылку или ID уже опубликованного лота, фактическую цену и способ выдачи. Пример { "sku": "RM-000001", "lot": "ID_ЛОТА", "price": 90, "delivery": "manual" }. Для «Данных товара» используйте native.',
-    "native": 'Введите {"sku":"RM-000001"} для просмотра данных карточки из очереди или связанного лота native. Одноразовый ключ следует указать в одном лоте без перевыставления.',
-    "intake": 'Сверьте на Playerok, что заказ оплачен. Пришлите { "order": "ID_СДЕЛКИ", "lot": "ID_ЛОТА", "paid": true }.',
-    "sale": 'После выдачи пришлите суммы из сделки { "gross": 90, "fee": 18, "extra": 0, "delivered": true }. Суммы в рублях.',
-    "refund": 'После возврата на площадке пришлите { "amount": 90, "fee_recovered": 0, "refunded": true }.',
-    "flag": 'Введите { "reason": "Причина остановки выдачи" }.',
+    "import": ("Пришлите ZIP документом. В корне до 100 папок. В каждой — товар, "
+               "description.txt и license.txt. Можно использовать product.json с описанием, "
+               "лицензией, себестоимостью, категориями и характеристиками. Пример в docs/resell.md."),
+    "images": ("Пришлите ZIP с файлами RM-000001.jpg, RM-000001__2.png и т. п. "
+               "Суффикс __2 означает слот 2. Можно отправить отдельное фото с подписью SKU."),
+    "prices": ('Пришлите JSON, например {"all": 120} или {"RM-000001": 99, "RM-000002": 120}. '
+               'Цены в рублях. На сайте цены меняются отдельно.'),
+    "bind": ('После публикации пришлите {"lot":"https://playerok.com/products/…","price":90,'
+             '"delivery":"manual"}. Используйте native, только если уже заполнили «Данные товара» в кабинете.'),
+    "intake": 'После проверки оплаты пришлите {"order":"ID_СДЕЛКИ","lot":"ID_ИЛИ_ССЫЛКА","paid":true}.',
+    "sale": 'После выдачи пришлите суммы из сделки: {"gross":90,"fee":18,"extra":0,"delivered":true}.',
+    "refund": 'После возврата на площадке пришлите {"amount":90,"fee_recovered":0,"refunded":true}.',
+    "flag": 'Пришлите {"reason":"Причина остановки выдачи"}.',
 }
 
 
@@ -52,7 +50,7 @@ class Input(StatesGroup):
 
 def keyboard(rows):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=title, callback_data=data) for title, data in row] for row in rows
+        [InlineKeyboardButton(text=str(title), callback_data=data) for title, data in row] for row in rows
     ])
 
 
@@ -60,18 +58,39 @@ def encode(mode, action, arg=""):
     return f"rm:{mode}:{action}" + (f":{arg}" if arg else "")
 
 
-def require_fields(data, *fields):
+def require_fields(data, *fields, confirm=None):
     if not isinstance(data, dict) or set(data) != set(fields):
         raise ResellError("Проверьте поля в отправленном JSON.")
-
-
-def confirm(data, field):
-    if data[field] is not True:
+    if confirm and data[confirm] is not True:
         raise ResellError("Подтверждение должно быть true.")
 
 
-def identifier(value):
-    return reference(value)
+def report_csv(result):
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, delimiter=";")
+    writer.writerow(("Папка", "Статус", "SKU или причина"))
+    for label, entries in (("Добавлен", result.added), ("Уже есть", result.duplicates),
+                           ("Отклонён", result.rejected)):
+        for folder, detail in entries:
+            if folder.lstrip().startswith(("=", "+", "-", "@")):
+                folder = "'" + folder
+            writer.writerow((folder, label, detail))
+    return stream.getvalue().encode("utf-8-sig")
+
+
+def import_template():
+    target = io.BytesIO()
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("Пример/product.json", json.dumps({
+            "title": "Учебный гайд", "category": "Гайды",
+            "description": "Учебный пример структуры архива.",
+            "rights": "Демонстрационная лицензия только для теста.",
+            "license_type": "single", "cost_rub": 2,
+            "characteristics": ["Файл UTF-8"],
+            "instructions": ["Откройте текстовый файл."],
+        }, ensure_ascii=False, indent=2))
+        archive.writestr("Пример/guide.txt", "Это тестовый файл для Dry Run.")
+    return target.getvalue()
 
 
 class ResellPanel:
@@ -91,7 +110,7 @@ class ResellPanel:
                 message.chat.type == "private" and message.chat.id == self.owner)
 
     def register(self, dp):
-        dp.message.register(self.command, Command("resell"))
+        dp.message.register(self.command, Command("shop", "resell"))
         inputs = (F.text & ~F.text.startswith("/")) | F.document | F.photo | F.text.startswith("/cancel")
         dp.message.register(self.receive, Input.data, inputs)
         dp.callback_query.register(self.callback, F.data.startswith("rm:"))
@@ -102,13 +121,6 @@ class ResellPanel:
         await state.clear()
         text, keys = await asyncio.to_thread(self.render, "d", "home")
         await msg.answer(text, reply_markup=keys, parse_mode=None)
-
-    async def update(self, msg, text, keys):
-        try:
-            await msg.edit_text(text, reply_markup=keys, parse_mode=None)
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc):
-                raise
 
     async def callback(self, query, state):
         msg = query.message
@@ -127,94 +139,88 @@ class ResellPanel:
         except (ResellError, sqlite3.Error) as exc:
             await msg.answer(self.public_error(exc), parse_mode=None)
         except Exception as exc:
-            LOG.error("Resell callback %s failed: %s", action, type(exc).__name__)
-            await msg.answer("Операция прервана. Проверьте раздел и журнал перед повтором.", parse_mode=None)
+            LOG.error("Shop callback %s failed: %s", action, type(exc).__name__)
+            await msg.answer("Операция прервана. Проверьте раздел перед повтором.", parse_mode=None)
 
     @staticmethod
     def public_error(exc):
         if isinstance(exc, ResellError):
             return str(exc)
-        LOG.error("Resell storage: %s", type(exc).__name__)
+        LOG.error("Shop storage: %s", type(exc).__name__)
         return "Не удалось сохранить операцию. Проверьте состояние и повторите."
+
+    @staticmethod
+    async def update(msg, text, keys):
+        try:
+            await msg.edit_text(text, reply_markup=keys, parse_mode=None)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc):
+                raise
 
     async def action(self, msg, state, mode, action, arg):
         manager = self.modes[mode]
         call = asyncio.to_thread
-        if action.startswith("input_"):
-            name = action[6:]
-            if name not in PROMPTS:
-                raise ResellError("Неизвестная операция.")
+        if action.startswith("in_") and action[3:] in PROMPTS:
+            name = action[3:]
             await state.set_state(Input.data)
             await state.set_data({"action": name, "mode": mode, "arg": arg})
+            rows = [[("⬅️ В магазин", encode(mode, "home"))]]
+            if name == "import":
+                rows.insert(0, [("Скачать пример для Dry Run", encode(mode, "template"))])
             await self.update(msg, self.header(mode) + "\n\n" + PROMPTS[name] + "\n/cancel — отмена.",
-                              keyboard([[("⬅️ В раздел", encode(mode, "home"))]]))
+                              keyboard(rows))
             return
-        if action == "seed" and manager.dry:
-            count = await call(manager.market.import_snapshot, dry_catalog())
-            await msg.answer(f"Загружено тестовых предложений: {count}.", parse_mode=None)
-            action = "market"
-        elif action == "plan":
-            count = await call(manager.procurement.plan)
-            await msg.answer(f"Добавлено в очередь: {count}.", parse_mode=None)
-            action = "buy"
-        elif action == "sim_buy" and manager.dry:
-            count = await call(manager.procurement.simulate)
-            await msg.answer(f"Смоделировано покупок: {count}.", parse_mode=None)
-            action = "buy"
-        elif action == "ai_batch":
-            with manager.db.session() as db:
-                skus = [r[0] for r in db.execute("""
-                    SELECT s.sku FROM rm_stock s LEFT JOIN rm_listing l ON l.sku=s.sku
-                    WHERE l.card IS NULL ORDER BY s.sku LIMIT 100
-                """)]
-            await self.generate(msg, manager, skus)
-            action = "ai"
-        elif action == "queue":
-            count = await call(manager.listings.queue)
-            await msg.answer(f"В очереди на публикацию: {count}.", parse_mode=None)
-            action = "listing"
-        elif action == "export":
-            offset = (int(arg) if arg else 0) * PAGE
-            data, count = await call(manager.listings.export, PAGE, offset)
-            if count == 0:
-                raise ResellError("На этой странице нет карточек в очереди.")
-            await self.document(msg, data, f"resell-{mode}-cards-{offset}.zip")
+        if action == "template":
+            await self.document(msg, import_template(), "shop-template-dry.zip")
             return
-        elif action == "missing":
-            await self.document(msg, await call(self.missing, manager), f"resell-{mode}-images.csv")
+        if action in {"generate", "prepare"}:
+            skus = await call(self.pending_cards, manager)
+            try:
+                for offset in range(0, len(skus), 100):
+                    await self.generate(msg, manager, skus[offset:offset + 100])
+                if action == "generate" and not skus:
+                    await msg.answer("У всех товаров уже есть карточки.", parse_mode=None)
+            except ResellError as exc:
+                await msg.answer(str(exc), parse_mode=None)
+            if action == "prepare":
+                count, rejected = await call(manager.listings.queue)
+                reasons = "\n".join(f"{sku} · {reason}" for sku, reason in rejected[:10])
+                await msg.answer(f"Готовых черновиков: {count}. Нужны правки: {len(rejected)}.\n{reasons}",
+                                 parse_mode=None)
+                action = "queue"
+            else:
+                action = "stock"
+        elif action in {"export", "export_sku"}:
+            if action == "export_sku":
+                data, count = await call(manager.listings.export, 1, 0, arg)
+            else:
+                data, count = await call(manager.listings.export, PAGE, self.page(arg) * PAGE)
+            if not count:
+                raise ResellError("Готовых черновиков на этой странице нет.")
+            await self.document(msg, data, f"shop-{mode}-drafts.zip")
             return
-        elif action == "history":
-            await self.document(msg, await call(self.history, manager), f"resell-{mode}-history.csv")
-            return
-        elif action == "csv":
-            await self.document(msg, await call(manager.analytics.export, arg), f"resell-{mode}-{arg}.csv")
-            return
-        elif action in {"enable_stop", "resume"}:
-            await call(manager.toggle_stop, action == "enable_stop")
-            action = "stop"
-        elif action in {"mark_active", "mark_inactive"}:
-            await call(manager.listings.set_active, arg, action == "mark_active")
-            action = "item"
-        elif action == "unblock":
-            await call(manager.orders.unblock, arg)
-            action = "order"
-        elif action == "receipt":
-            with manager.db.session() as db:
-                row = db.execute("SELECT reference,receipt FROM rm_purchase WHERE id=?", (arg,)).fetchone()
-            if not row or not row["receipt"]:
-                raise ResellError("Чек не найден.")
-            receipt = await call(unseal, row["receipt"])
-            await msg.answer(f"Чек {row['reference']}\n" + receipt.decode("utf-8"),
-                             parse_mode=None, protect_content=True)
+        elif action == "native":
+            kind, payload, _ = await call(manager.orders.stock_payload, arg)
+            await self.send_payload(msg, arg, kind, payload, None)
             return
         elif action == "payload":
             with manager.db.session() as db:
                 sku = manager.orders._get(db, arg)["sku"]
-            await self.payload(msg, manager, sku, arg)
+            kind, payload, name = await call(manager.orders.stock_payload, sku, arg)
+            await self.send_payload(msg, sku, kind, payload, name)
             return
-        elif action == "preview_image":
+        elif action == "unblock":
+            await call(manager.orders.unblock, arg)
+            action = "order"
+        elif action in {"mark_active", "mark_inactive"}:
+            await call(manager.listings.set_active, arg, action == "mark_active")
+            action = "item"
+        elif action == "resume":
+            await call(manager.toggle_stop, False)
+            action = "orders"
+        elif action == "photo":
+            sku, slot = arg.rsplit("-", 1)
             with manager.db.session() as db:
-                sku, slot = arg.rsplit("-", 1)
                 row = db.execute("SELECT content FROM rm_image WHERE sku=? AND slot=?", (sku, slot)).fetchone()
             if not row:
                 raise ResellError("Нет такого изображения.")
@@ -222,8 +228,9 @@ class ResellPanel:
             return
         elif action == "sim_bind" and manager.dry:
             with manager.db.session() as db:
-                price = get_card(db, arg)["price"]
-            await call(manager.listings.bind, arg, "TEST-" + arg, price // 100, "native")
+                row = get_card(db, arg)
+            mode_delivery = "native" if row["payload_kind"] == "text" else "manual"
+            await call(manager.listings.bind, arg, "TEST-" + arg, row["price"] // 100, mode_delivery)
             action = "item"
         elif action == "sim_sale" and manager.dry:
             profit = await call(manager.orders.simulate, arg)
@@ -236,24 +243,17 @@ class ResellPanel:
         if not self._allowed(msg, msg.from_user):
             return
         flow = await state.get_data()
-        if msg.text and msg.text.startswith("/cancel"):
-            await state.clear()
-            text, keys = await asyncio.to_thread(self.render, flow.get("mode", "d"), "home")
-            await msg.answer(text, reply_markup=keys, parse_mode=None)
-            return
         mode, action, arg = flow.get("mode"), flow.get("action"), flow.get("arg")
         if mode not in self.modes or action not in PROMPTS:
             await state.clear()
             return
-        # The operation may contain a digital key or receipt. Remove the source message where possible.
-        if action == "finish":
-            try:
-                await msg.delete()
-            except TelegramBadRequest:
-                pass
+        if msg.text and msg.text.startswith("/cancel"):
+            await state.clear()
+            text, keys = await asyncio.to_thread(self.render, mode, "home")
+            await msg.answer(text, reply_markup=keys, parse_mode=None)
+            return
         try:
-            manager = self.modes[mode]
-            result = await self.submit(msg, manager, action, arg)
+            result = await self.submit(msg, self.modes[mode], action, arg)
         except (ResellError, sqlite3.Error) as exc:
             await msg.answer(self.public_error(exc), parse_mode=None)
             return
@@ -261,37 +261,45 @@ class ResellPanel:
             await msg.answer("Проверьте формат JSON и значения полей.", parse_mode=None)
             return
         except Exception as exc:
-            LOG.error("Resell input %s failed: %s", action, type(exc).__name__)
+            LOG.error("Shop input %s failed: %s", action, type(exc).__name__)
             await msg.answer("Операция прервана. Проверьте состояние перед повтором.", parse_mode=None)
             return
-        await state.clear()
+        if await state.get_data() == flow:
+            await state.clear()
+        next_page = ("queue" if action in {"images", "prices", "bind"} else
+                     "stock" if action == "import" else "orders")
         await msg.answer(self.header(mode) + "\n" + result, parse_mode=None,
-                         reply_markup=keyboard([[("⬅️ В нужный раздел", encode(mode, self.return_to(action)))],
-                                                [("Дашборд", encode(mode, "home"))]]))
+                         reply_markup=keyboard([[("Открыть раздел", encode(mode, next_page)),
+                                                 ("В магазин", encode(mode, "home"))]]))
 
     @staticmethod
-    def return_to(action):
-        return {
-            "import": "market", "settings": "settings", "balance": "home", "approve": "buy",
-            "finish": "buy", "cancel": "buy", "ai": "ai", "image": "images", "price": "listing",
-            "bind": "listing", "native": "listing", "intake": "orders",
-            "sale": "orders", "refund": "orders", "flag": "orders",
-        }[action]
-
-    @staticmethod
-    async def download(msg, file):
-        if not file.file_size or not 0 < file.file_size <= MAX_FILE:
-            raise ResellError("Документ должен занимать до 10 МБ.")
+    async def download(msg, file, limit=MAX_FILE):
+        if not file.file_size or not 0 < file.file_size <= limit:
+            raise ResellError(f"Документ должен занимать до {limit // 1024**2} МБ.")
         buf = io.BytesIO()
         await msg.bot.download(file, destination=buf, timeout=30)
         value = buf.getvalue()
-        if len(value) > MAX_FILE:
-            raise ResellError("Документ больше 10 МБ.")
+        if len(value) > limit:
+            raise ResellError("Документ превышает допустимый размер.")
         return value
 
     async def submit(self, msg, manager, action, arg):
         call = asyncio.to_thread
-        if action == "image":
+        if action == "import":
+            file = msg.document
+            if not file or not (file.file_name or "").lower().endswith(".zip"):
+                raise ResellError("Загрузите ZIP документом.")
+            result = await call(manager.catalog.upload, await self.download(msg, file, MAX_ARCHIVE))
+            await self.document(msg, report_csv(result), "shop-import.csv")
+            summary = (f"На склад добавлено: {len(result.added)}. Пропущено дублей: {len(result.duplicates)}. "
+                       f"Отклонено: {len(result.rejected)}.")
+            await msg.answer(summary, parse_mode=None)
+            try:
+                await self.generate(msg, manager, [sku for _, sku in result.added])
+            except ResellError as exc:
+                return summary + "\nДля генерации: " + str(exc)
+            return summary
+        if action == "images":
             file = msg.document or (msg.photo[-1] if msg.photo else None)
             if not file:
                 raise ResellError("Приложите изображение или ZIP.")
@@ -299,98 +307,56 @@ class ResellPanel:
             sku, slot = None, None
             if msg.caption:
                 part, _, suffix = msg.caption.strip().partition("__")
-                sku = reference(part)
-                if suffix:
-                    slot = integer(int(suffix), 1, 10)
-            count = await call(manager.inventory.image_upload, await self.download(msg, file), name, sku, slot)
+                sku = reference(part.upper())
+                slot = int(suffix) if suffix else None
+            limit = MAX_ARCHIVE if name.lower().endswith(".zip") else MAX_FILE
+            count = await call(manager.inventory.image_upload, await self.download(msg, file, limit),
+                               name, sku, slot)
             return f"Сохранено изображений: {count}."
 
-        raw = msg.text or msg.caption or ""
-        if action == "import" and msg.document:
-            if not msg.document.file_size or msg.document.file_size > 2 * 1024 * 1024:
-                raise ResellError("JSON-файл должен занимать до 2 МБ.")
-            raw = (await self.download(msg, msg.document)).decode("utf-8-sig")
-        data = json.loads(raw)
-        match action:
-            case "import":
-                return f"Обновлено предложений: {await call(manager.market.import_snapshot, data)}."
-            case "settings":
-                await call(manager.db.configure, data)
-            case "balance":
-                require_fields(data, "platform", "amount")
-                await call(record_balance, manager.db, data["platform"], data["amount"])
-            case "approve":
-                require_fields(data, "total", "balance", "confirm")
-                confirm(data, "confirm")
-                await call(manager.procurement.approve, int(arg), data["total"], data["balance"])
-                return "Сумма зарезервирована. Завершите покупку на FunPay, если цена не изменилась."
-            case "finish":
-                if msg.document:
-                    require_fields(data, "order", "receipt", "actual")
-                    kind, value, name = "file", await self.download(msg, msg.document), msg.document.file_name
-                elif isinstance(data, dict) and "key" not in data:
-                    require_fields(data, "order", "receipt", "actual")
-                    await call(manager.procurement.record_purchase, int(arg), data["order"],
-                               data["receipt"], data["actual"])
-                    return "Чек учтён. Добавьте товар в этой же закупке."
-                else:
-                    require_fields(data, "order", "receipt", "actual", "key")
-                    kind, value, name = "text", data["key"], None
-                sku = await call(manager.procurement.complete, int(arg), data["order"], data["receipt"],
-                                 data["actual"], kind, value, name)
-                return f"Покупка учтена. На складе: {sku}."
-            case "cancel":
-                require_fields(data, "no_payment")
-                confirm(data, "no_payment")
-                await call(manager.procurement.cancel, int(arg), True)
-            case "ai":
-                require_fields(data, "skus")
-                if not isinstance(data["skus"], list):
-                    raise ResellError("Укажите список SKU.")
-                await self.generate(msg, manager, [identifier(sku) for sku in data["skus"]])
-            case "price":
-                await call(manager.listings.change_prices, data)
-            case "bind":
-                require_fields(data, "sku", "lot", "price", "delivery")
-                await call(manager.listings.bind, identifier(data["sku"]), data["lot"],
-                           data["price"], data["delivery"])
-            case "native":
-                require_fields(data, "sku")
-                await self.payload(msg, manager, identifier(data["sku"]))
-            case "intake":
-                require_fields(data, "order", "lot", "paid")
-                confirm(data, "paid")
-                await call(manager.orders.manual_intake, data["order"], data["lot"])
-            case "sale":
-                require_fields(data, "gross", "fee", "extra", "delivered")
-                confirm(data, "delivered")
-                profit = await call(manager.orders.settle, arg, data["gross"], data["fee"], data["extra"])
-                return f"Продажа учтена. Прибыль {rub(profit)}."
-            case "refund":
-                require_fields(data, "amount", "fee_recovered", "refunded")
-                confirm(data, "refunded")
-                await call(manager.orders.refund, arg, data["amount"], data["fee_recovered"])
-            case "flag":
-                require_fields(data, "reason")
-                await call(manager.orders.flag, arg, data["reason"])
-            case _:
-                raise ResellError("Неизвестная операция.")
+        data = json.loads(msg.text or "")
+        if action == "prices":
+            await call(manager.listings.change_prices, data)
+        elif action == "bind":
+            require_fields(data, "lot", "price", "delivery")
+            await call(manager.listings.bind, arg, data["lot"], data["price"], data["delivery"])
+        elif action == "intake":
+            require_fields(data, "order", "lot", "paid", confirm="paid")
+            await call(manager.orders.manual_intake, data["order"], data["lot"])
+        elif action == "sale":
+            require_fields(data, "gross", "fee", "extra", "delivered", confirm="delivered")
+            profit = await call(manager.orders.settle, arg, data["gross"], data["fee"], data["extra"])
+            return f"Продажа учтена. Прибыль по учтённым расходам: {rub(profit)}."
+        elif action == "refund":
+            require_fields(data, "amount", "fee_recovered", "refunded", confirm="refunded")
+            await call(manager.orders.refund, arg, data["amount"], data["fee_recovered"])
+        elif action == "flag":
+            require_fields(data, "reason")
+            await call(manager.orders.flag, arg, data["reason"])
+        else:
+            raise ResellError("Неизвестная операция.")
         return "Сохранено."
 
-    async def generate(self, msg, manager, skus):
-        if not skus:
-            await msg.answer("Нет товаров без карточек.")
-            return
-        await msg.answer(f"Генерация поставлена в работу: {len(skus)}.", parse_mode=None)
-        failures = await manager.generator.generate(skus)
-        if failures:
-            text = "\n".join(f"{sku} · {reason}" for sku, reason in failures[:10])
-            await msg.answer("Часть карточек не подготовлена.\n" + text, parse_mode=None)
-        else:
-            await msg.answer(f"Подготовлено карточек: {len(skus)}.", parse_mode=None)
+    @staticmethod
+    def pending_cards(manager):
+        with manager.db.session() as db:
+            return [r[0] for r in db.execute("""
+                SELECT s.sku FROM rm_stock s LEFT JOIN rm_listing l ON l.sku=s.sku
+                WHERE l.card IS NULL ORDER BY s.sku
+            """)]
 
-    async def payload(self, msg, manager, sku, order=None):
-        kind, payload, name = await asyncio.to_thread(manager.orders.stock_payload, sku, order)
+    @staticmethod
+    async def generate(msg, manager, skus):
+        if not skus:
+            return
+        await msg.answer(f"Подготавливаю карточки: {len(skus)}.", parse_mode=None)
+        failures = await manager.generator.generate(skus)
+        text = f"Создано карточек: {len(skus) - len(failures)} из {len(skus)}."
+        if failures:
+            text += "\n" + "\n".join(f"{sku} · {reason}" for sku, reason in failures[:6])
+        await msg.answer(text, parse_mode=None)
+
+    async def send_payload(self, msg, sku, kind, payload, name):
         if kind == "text":
             await msg.answer(f"{sku}\n" + payload.decode("utf-8"), parse_mode=None, protect_content=True)
         else:
@@ -401,247 +367,141 @@ class ResellPanel:
         await msg.answer_document(BufferedInputFile(data, filename=name), protect_content=True)
 
     @staticmethod
-    def missing(manager):
-        with manager.db.session() as db:
-            rows = [(r["sku"], json.loads(r["snapshot"])["title"]) for r in db.execute(
-                CARD_SQL + " WHERE NOT EXISTS (SELECT 1 FROM rm_image WHERE sku=s.sku) ORDER BY s.sku")]
-        return csv_bytes(("SKU", "Название"), rows)
-
-    @staticmethod
-    def history(manager):
-        with manager.db.session() as db:
-            rows = [("Цена", r["sku"], r["old"], r["new"], r["created"])
-                    for r in db.execute("SELECT * FROM rm_price ORDER BY id")]
-            rows.extend((r["event"], r["subject"], "", "", r["created"])
-                        for r in db.execute("SELECT * FROM rm_log ORDER BY id"))
-        return csv_bytes(("Операция", "Объект", "Старая цена", "Новая цена", "Время UNIX"), rows)
-
-    @staticmethod
     def header(mode):
-        return "Ресейл · 🧪 Dry Run" if mode == "d" else "Ресейл · реальные данные"
-
-    def render(self, mode, action, arg=""):
-        manager = self.modes[mode]
-        heading = self.header(mode)
-        def button(title, target, param=""):
-            return title, encode(mode, target, str(param))
-        back = [button("⬅️ Дашборд", "home")]
-        rows, lines = [], [heading, SECTIONS.get(action, "")]
-        if action == "home":
-            lines = [heading, manager.analytics.dashboard()]
-            section_buttons = [button(label, name) for name, label in SECTIONS.items()]
-            rows = [section_buttons[i:i+2] for i in range(0, len(section_buttons), 2)]
-            rows.append([("Перейти в реальные данные" if mode == "d" else "Перейти в Dry Run",
-                         encode("r" if mode == "d" else "d", "home"))])
-            rows.append([("⬅️ Панель продавца", "panel:menu")])
-            return "\n\n".join(lines), keyboard(rows)
-
-        if action in {"market", "found"}:
-            offers = manager.market.find()
-            if action == "market":
-                known = sum(offer["sales_30d"] is not None for offer in offers)
-                lines.extend([f"Прошли фильтры: {len(offers)} · известный спрос: {known}.",
-                              "Рынок оценивается по загруженным снимкам. Данные действуют 7 дней."])
-                rows = [[button("Загрузить снимок", "input_import"),
-                         button("Посмотреть товары", "found")], [button("Сформировать очередь", "plan")]]
-                if manager.dry:
-                    rows.append([button("Загрузить 100 тестовых товаров", "seed")])
-            else:
-                page = self.page(arg)
-                sample = offers[page * PAGE:(page + 1) * PAGE]
-                for item in sample:
-                    demand = "—" if item["sales_30d"] is None else str(item["sales_30d"])
-                    lines.append(f"{item['score']}/100 · {item['title'][:80]}\n"
-                                 f"{rub(item['cost'])} → {rub(item['recommended'])} · спрос/30 дней: {demand}")
-                    rows.append([button(f"Смотреть · {item['title'][:35]}", "offer", item["id"])])
-                rows.extend(self.nav(mode, action, page, len(offers)))
-        elif action == "offer":
-            offer = next((o for o in manager.market.find() if o["id"] == arg), None)
-            if not offer:
-                raise ResellError("Предложение неактуально.")
-            quote = PricingEngine(self.config(manager)).evaluate(
-                offer["recommended"], offer["cost"], list(offer["comparables"].values()))
-            lines.extend([offer["title"], offer["category"], offer["description"][:900], offer["url"],
-                          f"Поставщик: {offer['seller']} · отзывов: {offer['reviews']}",
-                          f"Лицензия: {offer['license'][:350]}",
-                          f"Конкуренты: {len(offer['comparables'])} · медиана: {rub(quote.market_price)}",
-                          f"Оценка {offer['score']}/100 · комиссия {rub(quote.fee)} · прибыль {rub(quote.profit)}"])
-            rows.append([button("⬅️ К предложениям", "found")])
-        elif action in {"buy", "stock", "listing", "orders"}:
-            page = self.page(arg)
-            lines2, navigation = self.table(manager, mode, action, page)
-            lines.extend(lines2)
-            rows.extend(navigation)
-            if action == "buy":
-                rows.append([button("Сформировать очередь", "plan")])
-                if manager.dry:
-                    rows.append([button("Смоделировать покупки", "sim_buy")])
-            elif action == "listing":
-                rows.extend([[button("В очередь публикации", "queue"), button("Экспорт ZIP", "export", page)],
-                             [button("Пакет цен", "input_price"), button("Связать лот", "input_bind")],
-                             [button("Данные товара Playerok", "input_native")]])
-            elif action == "orders":
-                rows.append([button("Внести оплаченный заказ", "input_intake")])
-        elif action == "purchase":
-            with manager.db.session() as db:
-                row = db.execute("""
-                    SELECT p.*,s.sku FROM rm_purchase p LEFT JOIN rm_stock s ON s.purchase=p.id
-                    WHERE p.id=?
-                """, (arg,)).fetchone()
-            if not row:
-                raise ResellError("Закупка не найдена.")
-            offer = json.loads(row["snapshot"])
-            lines.extend([offer["title"], offer["url"],
-                          f"{row['state']} · итог {rub(row['actual'] if row['actual'] is not None else row['estimate'])}",
-                          f"Поставщик: {offer['seller']}", f"Лицензия: {offer['license'][:500]}"])
-            if row["state"] == "queued":
-                rows.append([button("Подтвердить цену и баланс", "input_approve", arg)])
-            if row["state"] in {"approved", "purchased"} and not row["sku"]:
-                rows.append([button("Внести чек и товар", "input_finish", arg)])
-            if row["receipt"]:
-                rows.append([button("Посмотреть чек", "receipt", arg)])
-            if row["sku"]:
-                rows.append([button("На склад", "item", row["sku"])])
-            if row["state"] in {"queued", "approved"}:
-                rows.append([button("Отменить закупку", "input_cancel", arg)])
-            rows.append([button("⬅️ К закупкам", "buy")])
-        elif action == "item":
-            with manager.db.session() as db:
-                row = get_card(db, arg)
-                slots = [r[0] for r in db.execute("SELECT slot FROM rm_image WHERE sku=? ORDER BY slot", (arg,))]
-                sales, profit = db.execute("""
-                    SELECT COUNT(*),COALESCE(SUM(gross-fee-cost-extra-COALESCE(refund,0)
-                                                  + COALESCE(refund_fee,0)),0)
-                    FROM rm_order WHERE sku=? AND delivered IS NOT NULL
-                """, (arg,)).fetchone()
-                consumed = db.execute("SELECT 1 FROM rm_allocation WHERE sku=?", (arg,)).fetchone()
-            card, offer = json.loads(row["card"]) if row["card"] else None, json.loads(row["snapshot"])
-            state = "зарезервирован/выдан" if consumed else "доступен"
-            lines.extend([str(arg), f"{state} · {row['license_type']} · продаж {sales} · прибыль {rub(profit)}",
-                          f"Цена {rub(row['price'])} · себестоимость {rub(row['cost'])}",
-                          f"Лот: {row['lot_id'] or '—'} · изображений {len(slots)}",
-                          (card["description"][:2000] if card else offer["title"] + "\n" + offer["description"][:900])])
-            if card and card["instructions"]:
-                lines.append("Покупателю\n" + "\n".join(card["instructions"])[:700])
-            if slots:
-                rows.append([button(str(i), "preview_image", f"{arg}-{i}") for i in slots[:5]])
-                if len(slots) > 5:
-                    rows.append([button(str(i), "preview_image", f"{arg}-{i}") for i in slots[5:]])
-            if row["lot_id"] and not consumed:
-                active = row["active"]
-                rows.append([button("Отметить снятие" if active else "Отметить размещение",
-                                    "mark_inactive" if active else "mark_active", arg)])
-            if manager.dry and row["queued"]:
-                rows.append([button("Связать тестовый лот", "sim_bind", arg)])
-            if manager.dry and row["lot_id"] and not consumed and not sales:
-                rows.append([button("Смоделировать заказ", "sim_sale", arg)])
-            rows.append([button("⬅️ На склад", "stock"), button("К объявлениям", "listing")])
-        elif action == "order":
-            with manager.db.session() as db:
-                row = manager.orders._get(db, arg)
-            lines.extend([f"{arg} · {row['sku']} · {row['state']}",
-                          f"Выручка {rub(row['gross'])} · комиссия {rub(row['fee'])}",
-                          row["note"] or ""])
-            if row["state"] == "pending":
-                rows.extend([[button("Получить данные выдачи", "payload", arg)],
-                             [button("Учесть доставку", "input_sale", arg),
-                              button("Остановить выдачу", "input_flag", arg)]])
-            if row["state"] == "blocked":
-                rows.append([button("Возобновить этот заказ", "unblock", arg)])
-            if row["state"] != "refunded":
-                rows.append([button("Внести возврат", "input_refund", arg)])
-            rows.append([button("⬅️ К заказам", "orders")])
-        elif action == "ai":
-            lines.append("До 100 карточек за запуск. ИИ подбирает структуру и порядок подтверждённых фактов.")
-            rows = [[button("Сгенерировать до 100 карточек", "ai_batch")],
-                    [button("Выбрать SKU", "input_ai")]]
-        elif action == "images":
-            lines.append("Форматы PNG, JPEG, WebP. До 10 фото на SKU. Подпись RM-000001__2 заменяет слот 2.")
-            rows = [[button("Загрузить фото или ZIP", "input_image")],
-                    [button("Список товаров без фото", "missing")]]
-        elif action == "finance":
-            period = arg or "day"
-            report = manager.analytics.report(period)
-            lines.append(PERIODS[period])
-            labels = {"gross": "Оборот", "purchases": "Закупки", "fees": "Комиссии",
-                      "refunds": "Возвраты", "ai": "Расходы AI", "ai_reserved": "Резерв AI",
-                      "profit": "Прибыль", "average": "Средний чек"}
-            lines.append("\n".join(f"{label}: {rub(report[key])}" for key, label in labels.items()))
-            roi = "—" if report["roi"] is None else f"{report['roi']}%"
-            lines.append(f"ROI: {roi} · без продаж за период: {len(report['unsold'])}")
-            lines.extend(f"{sku} · {count} продаж" for sku, count in report["leaders"][:4])
-            lines.extend(f"{category} · {rub(profit)}" for category, profit in report["categories"][:4])
-            rows = [[button(label, "finance", key) for key, label in PERIODS.items()],
-                    [button("Экспорт CSV", "csv", period), button("Журнал и цены", "history")]]
-        elif action == "settings":
-            config = self.config(manager)
-            lines.append("\n".join(f"{key}: {rub(val) if key in AMOUNTS else val}"
-                                    for key, val in config.items() if key != "stopped"))
-            rows = [[button("Изменить параметры", "input_settings"), button("Внести баланс", "input_balance")]]
-        elif action == "stop":
-            active = self.config(manager).get("stopped", False)
-            lines.append("Приостановлены новые резервы, генерация и доступ к данным выдачи."
-                         if active else "Работа разрешена.")
-            lines.append("Внешние сделки и штатная выдача Playerok управляются в кабинете площадки.")
-            rows = [[button("Возобновить" if active else "Остановить",
-                            "resume" if active else "enable_stop")]]
-        else:
-            raise ResellError("Раздел не найден.")
-        return "\n\n".join(line for line in lines if line)[:4000], keyboard(rows + [back])
-
-    @staticmethod
-    def config(manager):
-        with manager.db.session() as db:
-            return settings(db)
+        return "Магазин · 🧪 Dry Run" if mode == "d" else "Магазин · реальные данные"
 
     @staticmethod
     def page(arg):
         try:
-            return integer(int(arg or 0), 0, 100000)
+            page = int(arg or 0)
+            if not 0 <= page <= 100000:
+                raise ValueError
+            return page
         except ValueError:
             raise ResellError("Некорректная страница.") from None
 
+    def render(self, mode, action, arg=""):
+        manager = self.modes[mode]
+        lines, rows = [self.header(mode)], []
+        def button(title, target, param=""):
+            return title, encode(mode, target, str(param))
+
+        if action == "home":
+            labels = [button(label, name) for label, name in SECTIONS]
+            rows = [labels[i:i+2] for i in range(0, len(labels), 2)]
+            rows.extend([[("Перейти в реальные данные" if mode == "d" else "Перейти в Dry Run",
+                           encode("r" if mode == "d" else "d", "home"))],
+                         [("⬅️ Панель продавца", "panel:menu")]])
+            return "\n".join(lines), keyboard(rows)
+        if action in {"stock", "queue", "orders"}:
+            page = self.page(arg)
+            lines2, navigation = self.table(manager, mode, action, page)
+            lines.extend(lines2)
+            rows.extend(navigation)
+            if action == "queue":
+                rows.extend([[button("Подготовить все", "prepare")],
+                             [button("Выгрузить ZIP этой страницы", "export", page)]])
+            elif action == "orders":
+                rows.append([button("Внести оплаченный заказ", "in_intake")])
+                with manager.db.session() as db:
+                    paused = db.execute("SELECT value FROM rm_settings WHERE key='stopped'").fetchone()
+                if paused and paused["value"] == "true":
+                    rows.append([button("Возобновить магазин", "resume")])
+        elif action == "item":
+            with manager.db.session() as db:
+                row = get_card(db, arg)
+                slots = [r[0] for r in db.execute("SELECT slot FROM rm_image WHERE sku=? ORDER BY slot", (arg,))]
+                consumed = db.execute("SELECT 1 FROM rm_allocation WHERE sku=?", (arg,)).fetchone()
+            source = json.loads(row["source"])
+            card = json.loads(row["card"]) if row["card"] else None
+            title = card["title"] if card else source["title"]
+            cost = rub(row["cost"]) if source.get("cost_known", True) else "не указана"
+            lines.extend([f"{arg} · {title}", f"Цена {rub(row['price'])} · себестоимость {cost}",
+                          "Одноразовый товар" if row["license_type"] == "single" else "Многократная лицензия",
+                          f"Лот: {row['lot_id'] or 'пока не привязан'} · фото: {row['images']}"])
+            if consumed:
+                lines.append("Одноразовая единица закреплена за заказом.")
+            if card:
+                lines.extend([f"Категория: {card['category']}", card["description"][:2100]])
+                if card.get("instructions"):
+                    lines.append("Инструкция\n" + "\n".join(card["instructions"])[:700])
+            else:
+                lines.extend(["Карточка ещё не создана.", source["description"][:1000]])
+            for start in range(0, len(slots), 5):
+                rows.append([button(f"Фото {i}", "photo", f"{arg}-{i}") for i in slots[start:start+5]])
+            if row["queued"]:
+                rows.append([button("Скачать черновик", "export_sku", arg),
+                             button("Привязать лот", "in_bind", arg)])
+                if row["payload_kind"] == "text":
+                    rows.append([button("Данные товара Playerok", "native", arg)])
+                if manager.dry:
+                    rows.append([button("Связать тестовый лот", "sim_bind", arg)])
+            if row["lot_id"] and not consumed:
+                active = row["active"]
+                rows.append([button("Отметить снятие" if active else "Отметить размещение",
+                                    "mark_inactive" if active else "mark_active", arg)])
+                if manager.dry:
+                    rows.append([button("Смоделировать заказ", "sim_sale", arg)])
+            rows.append([button("⬅️ Склад", "stock"), button("Очередь", "queue")])
+        elif action == "order":
+            with manager.db.session() as db:
+                row = manager.orders._get(db, arg)
+                delivery = get_card(db, row["sku"])["delivery"]
+            labels = {"pending": "ожидает сверки выдачи", "delivered": "выдан",
+                      "blocked": "приостановлен", "refunded": "возврат"}
+            lines.extend([f"{arg} · {row['sku']} · {labels[row['state']]}",
+                          f"Выручка {rub(row['gross'])} · комиссия {rub(row['fee'])}", row["note"] or ""])
+            if row["state"] == "pending":
+                if delivery == "manual" or manager.dry:
+                    rows.append([button("Получить данные выдачи", "payload", arg)])
+                rows.append([button("Учесть доставку", "in_sale", arg),
+                             button("Остановить выдачу", "in_flag", arg)])
+            if row["state"] == "blocked":
+                rows.append([button("Возобновить заказ", "unblock", arg)])
+            if row["state"] != "refunded":
+                rows.append([button("Внести возврат", "in_refund", arg)])
+            rows.append([button("⬅️ Заказы", "orders")])
+        elif action == "stats":
+            period = arg or "all"
+            if period not in PERIODS:
+                raise ResellError("Неизвестный период.")
+            lines.extend([PERIODS[period], manager.analytics.summary(period)])
+            rows.append([button(label, "stats", key) for key, label in PERIODS.items()])
+        else:
+            raise ResellError("Раздел изменился. Откройте /shop.")
+        return "\n\n".join(line for line in lines if line)[:4000], keyboard(
+            rows + [[button("⬅️ В магазин", "home")]])
+
     @staticmethod
-    def nav(mode, action, page, count):
+    def table(manager, mode, action, page):
+        titles = {"stock": "Склад", "queue": "Готовые черновики к ручной публикации", "orders": "Заказы"}
+        lines, rows = [titles[action]], []
+        args = (PAGE, page * PAGE)
+        with manager.db.session() as db:
+            if action == "orders":
+                count = db.execute("SELECT COUNT(*) FROM rm_order").fetchone()[0]
+                for row in db.execute("SELECT * FROM rm_order ORDER BY created DESC,id LIMIT ? OFFSET ?", args):
+                    label = f"{row['sku']} · {row['id'][:14]} · {row['state']}"
+                    rows.append([(label, encode(mode, "order", row["id"]))])
+            else:
+                where = " WHERE l.queued=1 AND l.lot_id IS NULL" if action == "queue" else ""
+                count = db.execute("""
+                    SELECT COUNT(*) FROM rm_stock s LEFT JOIN rm_listing l ON l.sku=s.sku
+                """ + where).fetchone()[0]
+                for row in db.execute(CARD_SQL + where + " ORDER BY s.sku LIMIT ? OFFSET ?", args):
+                    sku = row["sku"]
+                    title = json.loads(row["source"])["title"][:46]
+                    lines.append(f"{sku} · {rub(row['price'])} · фото {row['images']}")
+                    rows.append([(f"{sku} · {title}", encode(mode, "item", sku))])
+        if count == 0:
+            lines.append("Пока пусто.")
         buttons = []
         if page > 0:
             buttons.append(("‹ Назад", encode(mode, action, str(page - 1))))
         if (page + 1) * PAGE < count:
             buttons.append(("Дальше ›", encode(mode, action, str(page + 1))))
-        return [buttons] if buttons else []
-
-    def table(self, manager, mode, action, page):
-        lines, rows = [], []
-        with manager.db.session() as db:
-            filter_ = " FROM rm_purchase" if action == "buy" else (
-                " FROM rm_order" if action == "orders" else " FROM rm_stock s")
-            if action == "listing":
-                filter_ += " JOIN rm_listing l ON l.sku=s.sku"
-            count = db.execute("SELECT COUNT(*)" + filter_).fetchone()[0]
-            args = (PAGE, page * PAGE)
-            if action == "buy":
-                records = db.execute("SELECT *" + filter_ + " ORDER BY id DESC LIMIT ? OFFSET ?", args)
-                for r in records:
-                    offer = json.loads(r["snapshot"])
-                    label = f"#{r['id']} · {r['state']} · {offer['title'][:38]}"
-                    rows.append([(label, encode(mode, "purchase", str(r["id"])))])
-            elif action == "orders":
-                records = db.execute("SELECT *" + filter_ + " ORDER BY created DESC,id LIMIT ? OFFSET ?", args)
-                for r in records:
-                    label = f"{r['sku']} · {r['id'][:14]} · {r['state']}"
-                    rows.append([(label, encode(mode, "order", r["id"]))])
-            else:
-                condition = " WHERE l.card IS NOT NULL" if action == "listing" else ""
-                order = " ORDER BY l.queued DESC,s.sku" if action == "listing" else " ORDER BY s.sku"
-                records = db.execute(CARD_SQL + condition + order + " LIMIT ? OFFSET ?", args)
-                for r in records:
-                    lines.append(f"{r['sku']} · {rub(r['price'])} · фото {r['images']}"
-                                 + (" · в очереди" if r["queued"] else " · связан" if r["lot_id"] else ""))
-                    label = json.loads(r["snapshot"])["title"][:46]
-                    rows.append([(f"{r['sku']} · {label}", encode(mode, "item", r["sku"]))])
-        if count == 0:
-            lines.append("Пока пусто.")
-        rows.extend(self.nav(mode, action, page, count))
+        if buttons:
+            rows.append(buttons)
         return lines, rows
 
     async def paid_order(self, order, bot):
@@ -655,9 +515,9 @@ class ResellPanel:
         if message:
             try:
                 await bot.send_message(
-                    self.owner, f"💳 Ресейл · {sku}\nСделка {order.id}\n{message}", parse_mode=None,
+                    self.owner, f"💳 Магазин · {sku}\nСделка {order.id}\n{message}", parse_mode=None,
                     reply_markup=keyboard([[("Открыть заказ", encode("r", "order", order.id))]])
                 )
             except Exception as exc:
-                LOG.error("Resell order notification failed: %s", type(exc).__name__)
+                LOG.error("Shop order notification failed: %s", type(exc).__name__)
         return True

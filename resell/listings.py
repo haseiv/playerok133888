@@ -3,15 +3,15 @@ import json
 import zipfile
 from urllib.parse import unquote, urlsplit
 
-from .funpay import clean, platform_url
+from .validation import clean, playerok_url
 from .pricing import PricingEngine, ResellError, money
 from .storage import audit, now, require_running, settings
 
 
 CARD_SQL = """
-    SELECT s.*,p.snapshot,l.card,l.queued,l.lot_id,l.delivery,l.published_price,l.active,
+    SELECT s.*,l.card,l.queued,l.lot_id,l.delivery,l.published_price,l.active,
            (SELECT COUNT(*) FROM rm_image i WHERE i.sku=s.sku) AS images
-    FROM rm_stock s JOIN rm_purchase p ON p.id=s.purchase
+    FROM rm_stock s
     LEFT JOIN rm_listing l ON l.sku=s.sku
 """
 
@@ -19,7 +19,7 @@ CARD_SQL = """
 def lot_key(value):
     value = clean(value, 500)
     if value.startswith("https://"):
-        url = platform_url(value, "playerok")
+        url = playerok_url(value)
         parts = urlsplit(url).path.strip("/").split("/")
         if len(parts) != 2 or parts[0] != "products":
             raise ResellError("Укажите ссылку на товар Playerok.")
@@ -45,10 +45,10 @@ class ListingManager:
             raise ResellError("Укажите цены для 1–100 SKU.")
         with self.database.session(write=True) as db:
             engine = PricingEngine(settings(db))
+            if set(values) == {"all"}:
+                values = {row["sku"]: values["all"] for row in db.execute("SELECT sku FROM rm_stock")}
             for sku, value in values.items():
                 price = money(value)
-                if price % 100:
-                    raise ResellError("Цены Playerok указываются целыми рублями.")
                 row = get_card(db, sku)
                 engine.require_viable(price, row["cost"])
                 if row["price"] == price:
@@ -58,19 +58,36 @@ class ListingManager:
                            (sku, row["price"], price, now()))
             audit(db, "price_batch", len(values))
 
-    def queue(self, sku=None):
+    @staticmethod
+    def _check_draft(row, engine):
+        if not row["card"]:
+            raise ResellError("Нужна карточка.")
+        card = json.loads(row["card"])
+        if any(not isinstance(card.get(key), str) or not card[key].strip()
+               for key in ("title", "category", "description")):
+            raise ResellError("Заполните название, категорию и описание.")
+        if not row["images"]:
+            raise ResellError("Добавьте изображение.")
+        engine.require_viable(row["price"], row["cost"])
+
+    def queue(self):
         with self.database.session(write=True) as db:
             require_running(db)
-            rows = db.execute(CARD_SQL + """
-                WHERE l.card IS NOT NULL AND l.lot_id IS NULL
-                  AND EXISTS (SELECT 1 FROM rm_image i WHERE i.sku=s.sku)
-            """ + (" AND s.sku=?" if sku else ""), (sku,) if sku else ()).fetchall()
+            rows = db.execute(CARD_SQL + " WHERE l.lot_id IS NULL ORDER BY s.sku").fetchall()
             engine = PricingEngine(settings(db))
+            count, rejected = 0, []
             for row in rows:
-                engine.require_viable(row["price"], row["cost"])
+                try:
+                    self._check_draft(row, engine)
+                except ResellError as exc:
+                    rejected.append((row["sku"], str(exc)))
+                    if row["queued"]:
+                        db.execute("UPDATE rm_listing SET queued=0 WHERE sku=?", (row["sku"],))
+                    continue
                 db.execute("UPDATE rm_listing SET queued=1 WHERE sku=?", (row["sku"],))
-            audit(db, "listing_queue", len(rows))
-            return len(rows)
+                count += 1
+            audit(db, "listing_queue", count)
+            return count, rejected
 
     def bind(self, sku, lot_id, price, delivery):
         lot_id, price = lot_key(lot_id), money(price)
@@ -81,6 +98,8 @@ class ListingManager:
             row = get_card(db, sku)
             if not row["queued"] and not row["lot_id"]:
                 raise ResellError("Сначала подготовьте и поставьте карточку в очередь.")
+            if not row["lot_id"]:
+                self._check_draft(row, PricingEngine(settings(db)))
             if row["lot_id"] and (row["lot_id"], row["delivery"]) != (lot_id, delivery):
                 raise ResellError("SKU уже связан с другим объявлением или способом выдачи.")
             if row["delivery"] == "native" and delivery != "native":
@@ -115,17 +134,21 @@ class ListingManager:
             db.execute("UPDATE rm_listing SET active=? WHERE sku=?", (int(active), sku))
             audit(db, "listing_active" if active else "listing_inactive", sku)
 
-    def export(self, limit=15, offset=0):
+    def export(self, limit=7, offset=0, sku=None):
         with self.database.session() as db:
             result = io.BytesIO()
             engine = PricingEngine(settings(db))
-            cards = db.execute(CARD_SQL + """
-                WHERE l.queued=1 AND l.lot_id IS NULL ORDER BY s.sku LIMIT ? OFFSET ?
-            """, (limit, offset)).fetchall()
+            clauses = " WHERE l.queued=1 AND l.lot_id IS NULL"
+            args = []
+            if sku:
+                clauses += " AND s.sku=?"
+                args.append(sku)
+            cards = db.execute(CARD_SQL + clauses + " ORDER BY s.sku LIMIT ? OFFSET ?",
+                               [*args, limit, offset]).fetchall()
             with zipfile.ZipFile(result, "w", zipfile.ZIP_DEFLATED) as out:
                 total_bytes = 0
                 for row in cards:
-                    engine.require_viable(row["price"], row["cost"])
+                    self._check_draft(row, engine)
                     sku = row["sku"]
                     photos = []
                     for image in db.execute("SELECT * FROM rm_image WHERE sku=? ORDER BY slot", (sku,)):
@@ -141,4 +164,10 @@ class ListingManager:
                         "delivery": "Данные товара Playerok или ручная выдача в чате сделки",
                     }
                     out.writestr(f"{sku}/card.json", json.dumps(data, ensure_ascii=False, indent=2))
+                    lines = [data["title"], f"Категория: {data['category']}",
+                             f"Цена: {data['price_rub']} ₽", "", data["description"]]
+                    if data.get("instructions"):
+                        lines += ["", "Инструкция покупателю", *data["instructions"]]
+                    out.writestr(f"{sku}/Карточка.txt", "\n".join(lines))
+
         return result.getvalue(), len(cards)

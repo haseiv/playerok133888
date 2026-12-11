@@ -5,10 +5,13 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .pricing import DEFAULTS, ResellError, parse_settings
+from .pricing import ResellError
 
 
 SCHEMA = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+STOCK_SCHEMA = Path(__file__).with_name("stock-v2.sql").read_text(encoding="utf-8")
+SCHEMA_VERSION = 2
+DEFAULTS = {"sale_fee_bps": 2000, "extra_cost": 0, "ai_budget": 0}
 
 
 class Database:
@@ -19,13 +22,47 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
         os.close(fd)
-        with self.session() as db:
+        db = sqlite3.connect(self.path, timeout=30)
+        try:
             db.execute("PRAGMA journal_mode = WAL")
+            # A parent table must be rebuilt for v1. Check all foreign keys before committing.
+            db.execute("PRAGMA foreign_keys = OFF")
+            db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
-                db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version = 1;\nCOMMIT;")
-            elif version != 1:
-                raise ResellError("Версия базы Resell Manager не поддерживается.")
+                for statement in (STOCK_SCHEMA + SCHEMA).split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+            elif version == 1:
+                self._migrate_stock(db)
+            elif version != SCHEMA_VERSION:
+                raise ResellError("Версия базы магазина не поддерживается.")
+            if version < SCHEMA_VERSION:
+                if db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise ResellError("Нарушена целостность базы магазина. Миграция отменена.")
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            db.commit()
+        finally:
+            db.close()
+
+    @staticmethod
+    def _migrate_stock(db):
+        db.execute(STOCK_SCHEMA.replace("CREATE TABLE rm_stock", "CREATE TABLE rm_stock_next", 1))
+        db.execute("""
+            INSERT INTO rm_stock_next
+            SELECT s.sku,
+                   json_object('title',json_extract(p.snapshot,'$.title'),
+                               'description',COALESCE(json_extract(p.snapshot,'$.description'),''),
+                               'categories',json_array(json_extract(p.snapshot,'$.category')),
+                               'facts',json(COALESCE(json_extract(p.snapshot,'$.facts'),'{}')),
+                               'rights',json_extract(p.snapshot,'$.license')),
+                   s.cost,s.price,s.license_type,s.payload,s.payload_kind,s.filename,s.hash,s.created
+            FROM rm_stock s JOIN rm_purchase p ON p.id=s.purchase
+        """)
+        db.execute("DROP TABLE rm_stock")
+        db.execute("ALTER TABLE rm_stock_next RENAME TO rm_stock")
+        # Previous purchase rows are historical and remain available in the database.
+        audit(db, "shop_migration", SCHEMA_VERSION)
 
     @contextmanager
     def session(self, write=False):
@@ -59,56 +96,19 @@ class Database:
         finally:
             target.close()
 
-    def configure(self, changes):
-        changes = parse_settings(changes)
-        with self.session(write=True) as db:
-            current = settings(db)
-            new = current | changes
-            if new["sale_fee_bps"] + new["margin_bps"] >= 10000:
-                raise ResellError("Комиссия и минимальная маржа в сумме должны быть ниже 100%.")
-            committed = committed_cost(db)
-            if ("budget" in changes or "reinvest" in changes) and budget(db, new) < committed:
-                raise ResellError("Новый бюджет ниже расходов и действующих резервов.")
-            db.executemany("INSERT OR REPLACE INTO rm_settings VALUES (?,?)",
-                           [(k, json.dumps(v)) for k, v in changes.items()])
-            audit(db, "settings", ",".join(sorted(changes)))
-
-
 def now():
     return int(time.time())
 
 
 def settings(db):
-    return DEFAULTS | {r["key"]: json.loads(r["value"]) for r in db.execute("SELECT * FROM rm_settings")}
-
-
-def stopped(db):
-    return bool(settings(db).get("stopped", False))
+    return DEFAULTS | {r["key"]: json.loads(r["value"]) for r in db.execute(
+        "SELECT * FROM rm_settings WHERE key IN ('sale_fee_bps','extra_cost','ai_budget','stopped')"
+    )}
 
 
 def require_running(db):
-    if stopped(db):
-        raise ResellError("Ресейл остановлен. Сначала возобновите работу.")
-
-
-def committed_cost(db):
-    return db.execute("""
-        SELECT COALESCE(SUM(CASE state WHEN 'purchased' THEN actual
-                                      WHEN 'approved' THEN approved ELSE 0 END), 0)
-          FROM rm_purchase
-    """).fetchone()[0]
-
-
-def budget(db, config):
-    if not config["reinvest"]:
-        return config["budget"]
-    net = db.execute("""
-        SELECT COALESCE(SUM(gross - fee - extra - cost
-                           - COALESCE(refund, 0) + COALESCE(refund_fee, 0)), 0)
-          FROM rm_order WHERE delivered IS NOT NULL
-    """).fetchone()[0]
-    ai = db.execute("SELECT COALESCE(SUM(cost + reserved), 0) FROM rm_ai_charge").fetchone()[0]
-    return config["budget"] + max(0, net - ai)
+    if settings(db).get("stopped"):
+        raise ResellError("Магазин на паузе. Возобновите работу в разделе «Заказы».")
 
 
 def audit(db, event, subject):

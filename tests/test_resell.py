@@ -1,14 +1,14 @@
 import asyncio
 import io
-import itertools
 import json
-import random
+import sqlite3
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from cryptography.fernet import Fernet
 from PIL import Image
@@ -18,250 +18,205 @@ import crypto
 from config import cfg
 from playerok import Order
 from resell.ai import AIProductGenerator
-from resell.inventory import archive_entries, unseal
-from resell.market import dry_catalog
-from resell.pricing import DEFAULTS, PricingEngine, ResellError, money
-from resell.procurement import select
+from resell.inventory import archive_entries, seal, unseal
+from resell.listings import get_card
+from resell.pricing import ResellError
 from resell.service import ResellManager
-from resell.storage import Database, committed_cost
-from resell.telegram import ResellPanel
+from resell.telegram import ResellPanel, import_template, report_csv
 
 
-class PricingTests(unittest.TestCase):
-    def test_fee_rounding_price_floor_and_market_comparison(self):
-        engine = PricingEngine(DEFAULTS | {"sale_fee_bps": 1999, "margin_bps": 7654})
-        quote = engine.recommend(201, [3000, 8900, 12000])
-        self.assertGreaterEqual(quote.margin_bps, 7654)
-        self.assertGreaterEqual(quote.profit, 1)
-        self.assertFalse(quote.competitive)
-        self.assertEqual(0, quote.price % 100)
-        with self.assertRaises(ResellError):
-            money("1.001")
-
-    def test_optimizer_matches_exhaustive_search(self):
-        rng = random.Random(738)
-        for _ in range(50):
-            offers = [{"cost": rng.randrange(1, 25), "score": rng.randrange(0, 101)} for _ in range(8)]
-            offers.sort(key=lambda o: (-o["score"], o["cost"]))
-            limit = rng.randrange(1, 7)
-            capacity = rng.randrange(1, 60)
-
-            def objective(plan):
-                return len(plan), sum(o["score"] for o in plan), -sum(o["cost"] for o in plan)
-
-            optimum = max(objective(group) for size in range(limit + 1)
-                          for group in itertools.combinations(offers, size)
-                          if sum(o["cost"] for o in group) <= capacity)
-            self.assertEqual(optimum, objective(select(offers, limit, capacity)))
+def archive(entries):
+    target = io.BytesIO()
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as out:
+        for path, data in entries:
+            out.writestr(path, data)
+    return target.getvalue()
 
 
-class ResellTests(unittest.IsolatedAsyncioTestCase):
+def photo(color="brown"):
+    stream = io.BytesIO()
+    Image.new("RGB", (64, 48), color).save(stream, "PNG")
+    return stream.getvalue()
+
+
+def product(folder, *, payload="KEY-TEST-1", preview=False, repeat=False, **edits):
+    meta = {"title": f"Гайд {folder}", "description": "Подробный источник товара.",
+            "rights": "Демонстрационная лицензия.",
+            "license_type": "repeatable" if repeat else "single", "rights_confirmed": repeat,
+            "categories": ["Гайды", "Другое"], "cost_rub": 2, "characteristics": ["Формат UTF-8"],
+            "contents": ["Учебный материал"], "instructions": ["Откройте справку."]}
+    entries = [(f"{folder}/product.json", json.dumps(meta | edits, ensure_ascii=False))]
+    if isinstance(payload, dict):
+        entries.extend((f"{folder}/{name}", data) for name, data in payload.items())
+    else:
+        entries.append((f"{folder}/key.txt", payload))
+    if preview:
+        entries.append((f"{folder}/cover.png", photo()))
+    return entries
+
+
+class ShopTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.home = tempfile.TemporaryDirectory()
         self.addCleanup(self.home.cleanup)
-        for item in [patch.object(cfg, "fernet_key", Fernet.generate_key().decode()),
-                     patch.object(crypto, "_fernet", None)]:
-            item.start()
-            self.addCleanup(item.stop)
+        for setting in (patch.object(cfg, "fernet_key", Fernet.generate_key().decode()),
+                        patch.object(crypto, "_fernet", None)):
+            setting.start()
+            self.addCleanup(setting.stop)
         self.live = self.manager("live")
         self.dry = self.manager("dry")
 
-    def manager(self, mode):
-        m = ResellManager(Path(self.home.name) / f"{mode}.db", dry=mode == "dry",
-                          timezone="Europe/Samara", key_hash_secret="test-unique-secret")
+    def manager(self, mode, scanner=()):
+        name = f"{mode}.db"
+        m = ResellManager(Path(self.home.name) / name, dry=mode == "dry", timezone="Europe/Samara",
+                          scanner=scanner, key_hash_secret="a-test-hash-secret-not-for-deployment")
         m.db.initialize()
         return m
 
-    @staticmethod
-    def pictures(names):
-        out = io.BytesIO()
-        img = io.BytesIO()
-        Image.new("RGB", (64, 48), "brown").save(img, "PNG")
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
-            for name in names:
-                archive.writestr(name, img.getvalue())
-        return out.getvalue()
-
-    async def test_full_dry_run_100_and_restart_backup(self):
+    async def test_full_dry_run_100_via_telegram_import_without_network(self):
         m = self.dry
-        self.assertEqual(100, m.market.import_snapshot(dry_catalog()))
-        self.assertEqual(100, len(m.market.find()))
-        self.assertEqual(100, m.procurement.plan())
-        self.assertEqual(0, m.procurement.plan())
-        m.procurement.approve(1, 2, 200)
-        m.procurement.record_purchase(1, "TEST-1", "Учебный чек", 2)
-        m = self.manager("dry")
-        self.assertEqual(100, m.procurement.simulate())
-        self.assertEqual(0, m.procurement.simulate())
-        skus = [f"RM-{i:06d}" for i in range(1, 101)]
-        self.assertEqual([], await m.generator.generate(skus))
-        self.assertEqual(100, m.inventory.image_upload(
-            self.pictures(f"{sku}__1.png" for sku in skus), "cards.zip"))
-        self.assertEqual(100, m.listings.queue())
+        entries = [e for i in range(100) for e in product(
+            f"Item{i:03}", payload=f"SECRET-PAYLOAD-{i}", preview=i == 0)]
+        content = archive(entries)
+        msg = AsyncMock()
+        msg.document = SimpleNamespace(file_size=len(content), file_name="catalog.zip")
+
+        async def download(_file, destination, timeout):
+            destination.write(content)
+
+        msg.bot.download = AsyncMock(side_effect=download)
+        panel = ResellPanel()
+        panel.init(1234, {"r": self.live, "d": m})
+        with patch.object(m.generator, "_request", AsyncMock()) as api:
+            reply = await panel.submit(msg, m, "import", "")
+            self.assertIn("добавлено: 100", reply)
+            api.assert_not_awaited()
+        msg.answer_document.assert_awaited_once()
+        expected = [f"RM-{i:06d}" for i in range(1, 101)]
+        self.assertEqual(0, len(panel.pending_cards(m)))
+        self.assertEqual(100, len(m.catalog.upload(content).duplicates))
+        pictures = archive([(f"{sku}.png", photo()) for sku in expected[1:]])
+        self.assertEqual(99, m.inventory.image_upload(pictures, "photos.zip"))
+        self.assertEqual(1, m.inventory.image_upload(
+            archive([("RM-000001__1.png", photo("green"))]), "replacement.zip"))
+        self.assertEqual((100, []), m.listings.queue())
         bundle, count = m.listings.export(limit=100)
+        self.assertEqual(100, count)
         with zipfile.ZipFile(io.BytesIO(bundle)) as exported:
-            self.assertEqual(100, count)
-            self.assertEqual(200, len(exported.namelist()))
-            card = json.loads(exported.read(f"{skus[0]}/card.json"))
+            self.assertEqual(300, len(exported.namelist()))
+            card = json.loads(exported.read(f"{expected[0]}/card.json"))
             self.assertEqual(90, card["price_rub"])
-        sku = skus[0]
-        m.listings.bind(sku, f"TEST-{sku}", "90", "native")
-        self.assertEqual(7000, m.orders.simulate(sku))
+            self.assertEqual(["Откройте справку."], card["instructions"])
+            self.assertNotIn("SECRET-PAYLOAD", repr(card))
+        m.listings.change_prices({"all": 110})
+        with m.db.session() as db:
+            self.assertEqual([11000], [r[0] for r in db.execute("SELECT DISTINCT price FROM rm_stock")])
+        sku = expected[0]
+        m.listings.bind(sku, f"TEST-{sku}", "110", "native")
+        self.assertEqual(8600, m.orders.simulate(sku))
         with self.assertRaises(ResellError):
             m.orders.simulate(sku)
         m = self.manager("dry")
-        self.assertIsNone(m.orders.intake(f"SALE-{sku}", f"TEST-{sku}")[1])
-        self.assertEqual(0, self.live.analytics.report("all")["purchases"])
-        summary = m.analytics.report("all")
-        self.assertEqual((20000, 7000, 1800, 1, 0), tuple(
-            summary[k] for k in ("purchases", "profit", "fees", "number", "ai")))
-        backup = Path(self.home.name) / "backup.db"
-        m.db.backup(backup)
-        with Database(backup).session() as db:
-            self.assertEqual(100, db.execute("SELECT COUNT(*) FROM rm_stock").fetchone()[0])
-            self.assertEqual("ok", db.execute("PRAGMA quick_check").fetchone()[0])
-
-    async def test_price_balance_kill_switch_and_concurrent_approval(self):
-        m = self.live
-        m.db.configure({"budget": 4})
-        m.market.import_snapshot(dry_catalog()[:2])
-        m.procurement.plan()
-        with self.assertRaises(ResellError):
-            m.procurement.approve(1, 3, 10)
-        with self.assertRaises(ResellError):
-            m.procurement.approve(1, 2, 1)
-        m.toggle_stop(True)
-        with self.assertRaises(ResellError):
-            m.procurement.approve(1, 2, 3)
-        m.toggle_stop(False)
-        results = await asyncio.gather(
-            *(asyncio.to_thread(m.procurement.approve, i, 2, 4) for i in (1, 2)),
-            return_exceptions=True)
-        self.assertEqual(1, sum(isinstance(exc, ResellError) for exc in results))
+        self.assertEqual(0, self.live.analytics.report()["products"])
+        stats = m.analytics.report()
+        self.assertEqual((100, 1, 11000, 200, 2200, 8600),
+                         tuple(stats[k] for k in ("products", "sales", "gross", "cost", "fee", "profit")))
         with m.db.session() as db:
-            self.assertEqual(200, committed_cost(db))
-            approved = db.execute("SELECT id FROM rm_purchase WHERE state='approved'").fetchone()[0]
-        with self.assertRaises(ResellError):
-            m.db.configure({"budget": "1.99"})
-        with self.assertRaises(ResellError):
-            m.procurement.complete(approved, "CHECK1", "Receipt", "2.01", "text", "KEY")
-        # A paid, rejected download must still count against budget after restart.
-        with self.assertRaisesRegex(ResellError, "антивирус"):
-            m.procurement.complete(approved, "CHECK1", "Receipt", 2, "file", b"test", "guide.txt")
-        m = self.manager("live")
-        with m.db.session() as db:
-            self.assertEqual(200, committed_cost(db))
-            row = db.execute("SELECT receipt,state FROM rm_purchase WHERE id=?", (approved,)).fetchone()
-            self.assertEqual("purchased", row["state"])
-            self.assertEqual(b"Receipt", unseal(row["receipt"]))
-        sku = m.procurement.complete(approved, "CHECK1", "Receipt", 2, "text", "KEY")
-        self.assertEqual(sku, m.procurement.complete(approved, "CHECK1", "Receipt", 2, "text", "ignored"))
+            self.assertEqual(100, db.execute("SELECT COUNT(*) FROM rm_listing").fetchone()[0])
 
-    async def test_rights_demand_dedup_and_archive_paths(self):
-        offers = dry_catalog()[:4]
-        offers[0]["rights_verified"] = False
-        offers[1].pop("demand_url")
-        offers[1].pop("sales_30d")
-        offers[3]["title"] = offers[2]["title"].replace(" · ", " _ ")
-        self.dry.market.import_snapshot(offers)
-        found = self.dry.market.find()
-        self.assertEqual(2, len(found))
-        self.assertTrue(any(x["sales_30d"] is None for x in found))
+    async def test_archive_validation_skips_bad_products_and_keeps_good_ones(self):
+        report = self.dry.catalog.upload(archive(
+            product("ok", payload={"data/a.cfg": "a", "data/b.cfg": "b"}, preview=True) +
+            product("bad_rights", rights="") +
+            product("bad_file", payload={"evil.exe": b"MZtest"}) +
+            product("unknown_repeat", repeat=True, rights_confirmed=False)
+        ))
+        self.assertEqual([("ok", "RM-000001")], report.added)
+        self.assertEqual({"bad_rights", "bad_file", "unknown_repeat"}, {folder for folder, _ in report.rejected})
+        bundle = product("Duplicate", payload={"x/new.txt": "b", "y/name.txt": "a"})
+        self.assertEqual([("Duplicate", "RM-000001")], self.dry.catalog.upload(archive(bundle)).duplicates)
+        with self.assertRaisesRegex(ResellError, "100"):
+            self.dry.catalog.upload(archive([(f"p{i}/description.txt", "x") for i in range(101)]))
         with self.assertRaises(ResellError):
-            list(archive_entries(self.pictures(["../escape.png"])))
+            self.dry.catalog.upload(archive([("../escape.txt", "file")]))
+        with self.assertRaises(ResellError):
+            list(archive_entries(archive([("a.png", photo()), (" A.png", photo())])))
+        link = zipfile.ZipInfo("folder/link.txt")
+        link.create_system = 3
+        link.external_attr = (0o120777 << 16)
+        with self.assertRaises(ResellError):
+            self.dry.catalog.upload(archive([(link, "outside")]))
+        self.assertIn("bad_rights", report_csv(report).decode("utf-8-sig"))
+        self.assertEqual(1, len(self.dry.catalog.upload(import_template()).added))
 
-    async def test_routing_concurrent_keys_and_repeat_license(self):
+    async def test_real_file_requires_scanner_and_checks_exit_status(self):
+        content = archive(product("file", payload={"guide.txt": "CONTENT"}, repeat=True))
+        self.assertEqual(0, len(self.live.catalog.upload(content).added))
+        manager = self.manager("live", [sys.executable, "-c", "import sys; sys.exit(1)"])
+        self.assertIn("проверку", manager.catalog.upload(content).rejected[0][1])
+        scanner = "import pathlib,sys; sys.exit(pathlib.Path(sys.argv[1]).read_bytes() != b'CONTENT')"
+        manager = self.manager("live", [sys.executable, "-c", scanner])
+        self.assertEqual([("file", "RM-000001")], manager.catalog.upload(content).added)
+
+    async def test_native_routing_prevents_double_allocation_and_duplicate_listing(self):
         m = self.dry
-        m.market.import_snapshot(dry_catalog()[:2])
-        m.procurement.plan()
-        m.procurement.simulate()
-        skus = ["RM-000001", "RM-000002"]
-        await m.generator.generate(skus)
-        m.inventory.image_upload(self.pictures(f"{s}.png" for s in skus), "images.zip")
-        m.listings.queue()
-        with m.db.session() as db:
-            single = db.execute("SELECT sku FROM rm_stock WHERE license_type='single'").fetchone()[0]
-        repeat = next(s for s in skus if s != single)
-        m.listings.bind(single, "LOT-" + single, 90, "manual")
-        m.listings.bind(repeat, "https://playerok.com/products/test-repeat", 90, "manual")
-        candidates = await asyncio.gather(*(asyncio.to_thread(m.orders.intake, f"C{i}", "LOT-" + single)
-                                           for i in range(12)))
-        self.assertEqual(1, sum("зарезервирован" in c[1] for c in candidates))
-        with m.db.session() as db:
-            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM rm_allocation").fetchone()[0])
+        inputs = product("a", preview=True) + product("b", payload={"data.txt": "file"}, repeat=True)
+        self.assertEqual(2, len(m.catalog.upload(archive(inputs)).added))
+        self.assertEqual([], await m.generator.generate(["RM-000001", "RM-000002"]))
+        self.assertEqual((1, [("RM-000002", "Добавьте изображение.")]), m.listings.queue())
+        m.inventory.image_upload(archive([("RM-000002.png", photo())]), "images.zip")
+        self.assertEqual((2, []), m.listings.queue())
+        m.orders.stock_payload("RM-000001")
+        url = "https://playerok.com/products/test-listing"
+        m.listings.bind("RM-000001", url, 90, "native")
+        with self.assertRaises(ResellError):
+            m.listings.bind("RM-000002", url + "?source=other", 90, "manual")
+        with self.assertRaises(ResellError):
+            m.listings.bind("RM-000001", "different-lot", 90, "native")
+        m.listings.bind("RM-000002", "repeatable-lot", 90, "manual")
+
         panel = ResellPanel()
         panel.init(1234, {"r": m, "d": m})
-        fake_bot = AsyncMock()
-        with patch.object(bot, "resell_panel", panel), patch.object(bot, "bot", fake_bot, create=True), patch.object(
+        remote = AsyncMock()
+        with patch.object(bot, "resell_panel", panel), patch.object(bot, "bot", remote, create=True), patch.object(
             bot.storage, "delivery_complete", AsyncMock(return_value=False)
         ), patch.object(bot.storage, "resolve_product", AsyncMock()) as legacy:
-            for i in range(2):
-                await bot.handle_order(Order(f"R{i}", "item-uuid", "Legacy Title", "chat", "buyer", "test-repeat"))
-                m.orders.stock_payload(repeat, f"R{i}")
-                self.assertEqual(7000 if i == 0 else 7200, m.orders.settle(f"R{i}", 90, 18))
+            event = Order("sale-first", "private-uuid", "A listing", "chat", "buyer", "test-listing")
+            await bot.handle_order(event)
+            await bot.handle_order(event)
             legacy.assert_not_awaited()
-        self.assertEqual(2, fake_bot.send_message.await_count)
-        self.assertEqual(1234, fake_bot.send_message.call_args.args[0])
-        self.assertNotIn("ТЕСТОВЫЙ ТОВАР", str(fake_bot.send_message.call_args))
-        m.orders.refund("R0", 90, 18)
-        self.assertEqual(7000, m.analytics.report("all")["profit"])
+        self.assertEqual(1, remote.send_message.await_count)
+        self.assertNotIn("KEY-TEST-1", str(remote.send_message.call_args))
 
-    async def test_refund_before_delivery_keeps_key_allocated(self):
-        m = self.dry
-        m.market.import_snapshot(dry_catalog()[:1])
-        m.procurement.plan()
-        m.procurement.simulate()
-        sku = "RM-000001"
-        await m.generator.generate([sku])
-        m.inventory.image_upload(self.pictures([f"{sku}.png"]), "images.zip")
-        self.assertEqual(1, m.listings.queue())
-        m.orders.stock_payload(sku)
-        with self.assertRaises(ResellError):
-            m.listings.bind(sku, "lot", 90, "manual")
-        m.listings.bind(sku, "lot", 90, "native")
-        m.orders.intake("cancelled", "lot")
-        m.orders.refund("cancelled", 90, 18)
-        _, note = m.orders.intake("later", "lot")
-        self.assertIn("закреплён", note)
-        report = m.analytics.report("all")
-        self.assertEqual((0, 9000, 0), (report["gross"], report["refunds"], report["profit"]))
+        attempts = await asyncio.gather(*(asyncio.to_thread(
+            m.orders.intake, f"C{i}", "test-listing") for i in range(6)))
+        for _, note in attempts:
+            self.assertIn("закреплён за другим", note)
+        with m.db.session() as db:
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM rm_allocation").fetchone()[0])
 
-    async def test_telegram_owner_only_and_mode_context(self):
-        panel = ResellPanel()
-        panel.init(1234, {"r": self.live, "d": self.dry})
-        state = AsyncMock()
-        foreign = SimpleNamespace(from_user=SimpleNamespace(id=7777), chat=SimpleNamespace(
-            type="private", id=7777), answer=AsyncMock())
-        await panel.command(foreign, state)
-        foreign.answer.assert_not_awaited()
-        state.clear.assert_not_awaited()
-        group = SimpleNamespace(from_user=SimpleNamespace(id=1234), chat=SimpleNamespace(
-            type="group", id=1234), answer=AsyncMock())
-        await panel.command(group, state)
-        group.answer.assert_not_awaited()
-        owner = SimpleNamespace(from_user=SimpleNamespace(id=1234), chat=SimpleNamespace(
-            type="private", id=1234), answer=AsyncMock(), text='{"budget": 49}')
-        state.get_data.return_value = {"mode": "r", "action": "settings", "arg": ""}
-        await panel.receive(owner, state)
-        self.assertEqual(4900, panel.config(self.live)["budget"])
-        self.assertEqual(20000, panel.config(self.dry)["budget"])
-        await panel.command(owner, state)
-        self.assertIn("Dry Run", owner.answer.call_args.args[0])
+        for i in range(2):
+            order_id = f"repeat-{i}"
+            m.orders.intake(order_id, "repeatable-lot")
+            self.assertEqual(b"file", m.orders.stock_payload("RM-000002", order_id)[1])
+            self.assertEqual(7000 if i == 0 else 7200, m.orders.settle(order_id, 90, 18))
+        m.orders.refund("repeat-0", 90, 18)
+        self.assertEqual(7000, m.analytics.report()["profit"])
 
-    async def test_live_ai_structured_response_cache_and_cap(self):
+    async def test_structured_ai_never_sends_stock_keys_and_caches(self):
         m = self.live
-        m.market.import_snapshot(dry_catalog()[:1])
-        m.procurement.plan()
-        m.procurement.approve(1, 2, 4)
-        sku = m.procurement.complete(1, "ID", "Квитанция", 2, "text", "VERY-SECRET-PAYLOAD")
-        env = {
-            "RESELL_AI_URL": "https://provider.invalid/v1", "RESELL_AI_MODEL": "test",
-            "RESELL_AI_KEY": "safe-test-key", "RESELL_AI_INPUT_RUB_PER_M": "1000",
-            "RESELL_AI_OUTPUT_RUB_PER_M": "2000",
-        }
-        generator = m.generator
-        result = {"style": "plain", "layout": "example", "title_order": "title",
-                  "characteristics": [], "contents": [0], "benefits": [], "instructions": [0]}
+
+        data = archive(product("test", preview=True, payload="VERY-SECRET-PAYLOAD",
+                               description="Подробный источник товара.\nЗапустите редактор.", instructions=[]))
+        self.assertEqual(1, len(m.catalog.upload(data).added))
+        sku = "RM-000001"
+        env = {"RESELL_AI_URL": "https://provider.invalid/v1", "RESELL_AI_MODEL": "test",
+               "RESELL_AI_KEY": "test-api-key", "RESELL_AI_INPUT_RUB_PER_M": "1000",
+               "RESELL_AI_OUTPUT_RUB_PER_M": "2000", "RESELL_AI_BUDGET_RUB": "100"}
+        result = {"style": "plain", "category": 0, "title_order": "category_last", "title_detail": 0,
+                  "description": [0], "characteristics": [0], "contents": [0],
+                  "benefits": [], "instructions": [],
+                  "extract": {"characteristics": [], "contents": [], "benefits": [], "instructions": [1]}}
         data = {"usage": {"prompt_tokens": 200, "completion_tokens": 40},
                 "choices": [{"message": {"content": json.dumps(result)}}]}
         response = AsyncMock()
@@ -269,21 +224,86 @@ class ResellTests(unittest.IsolatedAsyncioTestCase):
         response.content.readexactly.side_effect = asyncio.IncompleteReadError(json.dumps(data).encode(), 65537)
         session = AsyncMock()
         session.__aenter__.return_value = session
-        # aiohttp's post returns a context manager rather than a coroutine.
-        from unittest.mock import MagicMock
         session.post = MagicMock()
         session.post.return_value.__aenter__.return_value = response
-        with patch.dict("os.environ", env), patch("resell.ai.aiohttp.ClientSession", return_value=session):
-            self.assertIn("лимит", (await generator.generate([sku]))[0][1])
+        with patch.dict("os.environ", env | {"RESELL_AI_BUDGET_RUB": "0"}), patch(
+            "resell.ai.aiohttp.ClientSession", return_value=session
+        ):
+            self.assertIn("лимит", (await m.generator.generate([sku]))[0][1])
             session.post.assert_not_called()
-            m.db.configure({"ai_budget": 100})
-            self.assertEqual([], await generator.generate([sku]))
-            self.assertEqual([], await generator.generate([sku]))
+        with patch.dict("os.environ", env), patch("resell.ai.aiohttp.ClientSession", return_value=session):
+            self.assertEqual([], await m.generator.generate([sku]))
+            self.assertEqual([], await m.generator.generate([sku]))
         self.assertEqual(1, session.post.call_count)
         self.assertNotIn("VERY-SECRET-PAYLOAD", str(session.post.call_args))
-        self.assertEqual(28, m.analytics.report("all")["ai"])
+        with m.db.session() as db:
+            row = get_card(db, sku)
+            card = json.loads(row["card"])
+            self.assertEqual("Гайды", card["category"])
+            self.assertIn("Формат UTF-8", card["title"])
+            self.assertIn("Подробный источник", card["description"])
+            self.assertEqual(["Запустите редактор."], card["instructions"])
+            self.assertEqual(28, db.execute("SELECT SUM(cost) FROM rm_ai_charge").fetchone()[0])
+        public = AIProductGenerator._public(json.loads(row["source"]))
         with self.assertRaises(ResellError):
-            AIProductGenerator._render(dry_catalog()[0], result | {"contents": [99]})
+            AIProductGenerator._render(public, result | {"contents": [99]})
+        with self.assertRaises(ResellError):
+            AIProductGenerator._render(public, result | {
+                "extract": result["extract"] | {"instructions": [99]}
+            })
+
+
+    async def test_migration_preserves_stock_card_images_and_paid_order(self):
+        path = Path(self.home.name) / "old.db"
+        db = sqlite3.connect(path)
+        fixture = Path(__file__).with_name("fixtures") / "resell-v1.sql"
+        db.executescript(fixture.read_text(encoding="utf-8"))
+        db.execute("PRAGMA user_version=1")
+        sku = "RM-000123"
+        snapshot = json.dumps({"title": "Старый товар", "description": "Лицензионный гайд",
+                               "category": "Гайды", "license": "Разрешение владельца", "facts": {}})
+        db.execute("INSERT INTO rm_offer VALUES ('1','same',?,1)", (snapshot,))
+        db.execute("""INSERT INTO rm_purchase(id,offer_id,fingerprint,snapshot,estimate,actual,state,created)
+                       VALUES (123,'1','same',?,300,300,'purchased',1)""", (snapshot,))
+        db.execute("INSERT INTO rm_stock VALUES (?,123,300,9000,'single',?,'text',NULL,'hash',1)",
+                   (sku, seal(b"old key")))
+        card = '{"title":"Старая карточка","category":"Гайды","description":"Описание"}'
+        db.execute("""INSERT INTO rm_listing VALUES (?, ?,0,'published','native',9000,0)""", (sku, card))
+        db.execute("INSERT INTO rm_image VALUES (?,1,?,'image-hash')", (sku, photo()))
+        db.execute("""INSERT INTO rm_order(id,sku,lot_id,state,gross,fee,extra,cost,created,delivered)
+                      VALUES ('OLD-ORDER',?,'published','delivered',9000,1800,0,300,1,1)""", (sku,))
+        db.execute("INSERT INTO rm_allocation VALUES (?,'OLD-ORDER')", (sku,))
+        db.commit()
+        db.close()
+
+        m = self.manager("old")
+        with m.db.session() as db:
+            row = get_card(db, sku)
+            self.assertEqual("Старый товар", json.loads(row["source"])["title"])
+            self.assertEqual(b"old key", unseal(row["payload"]))
+            self.assertEqual(card, row["card"])
+            self.assertEqual(1, row["images"])
+            self.assertEqual([], db.execute("PRAGMA foreign_key_check").fetchall())
+            self.assertEqual(2, db.execute("PRAGMA user_version").fetchone()[0])
+        self.assertIsNone(m.orders.intake("OLD-ORDER", "published")[1])
+        self.assertEqual(6900, m.analytics.report()["profit"])
+        self.assertEqual([("next", "RM-000124")], m.catalog.upload(archive(product("next"))).added)
+
+    async def test_owner_only_shop_menu(self):
+        panel = ResellPanel()
+        panel.init(1234, {"r": self.live, "d": self.dry})
+        state = AsyncMock()
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=7777), chat=SimpleNamespace(
+            type="private", id=7777), answer=AsyncMock())
+        await panel.command(msg, state)
+        msg.answer.assert_not_awaited()
+        msg.from_user.id = msg.chat.id = 1234
+        await panel.command(msg, state)
+        self.assertIn("Магазин", msg.answer.call_args.args[0])
+        rendered = [button.text for row in msg.answer.call_args.kwargs[
+            "reply_markup"].inline_keyboard for button in row]
+        self.assertIn("Импорт товаров", rendered)
+        self.assertNotIn("Закупки", rendered)
 
 
 if __name__ == "__main__":

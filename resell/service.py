@@ -7,10 +7,9 @@ from .ai import AIProductGenerator
 from .analytics import Analytics
 from .inventory import InventoryManager
 from .listings import ListingManager
-from .market import MarketAnalyzer
+from .catalog import CatalogImport
 from .orders import OrderManager
 from .pricing import ResellError
-from .procurement import ProcurementManager
 from .storage import Database, audit
 
 
@@ -18,9 +17,8 @@ class ResellManager:
     def __init__(self, path, *, dry, timezone, scanner=(), key_hash_secret=""):
         self.dry = dry
         self.db = Database(path)
-        self.market = MarketAnalyzer(self.db)
         self.inventory = InventoryManager(self.db, scanner, key_hash_secret)
-        self.procurement = ProcurementManager(self.db, self.inventory, dry)
+        self.catalog = CatalogImport(self.db, self.inventory, dry)
         self.generator = AIProductGenerator(self.db, dry)
         self.listings = ListingManager(self.db)
         self.orders = OrderManager(self.db, dry)

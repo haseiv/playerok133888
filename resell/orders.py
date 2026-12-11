@@ -1,4 +1,4 @@
-from .funpay import clean, reference
+from .validation import clean, reference
 from .inventory import unseal
 from .listings import get_card, lot_key
 from .pricing import PricingEngine, ResellError, money
@@ -69,6 +69,8 @@ class OrderManager:
                 order = self._get(db, order_id)
                 if order["sku"] != sku or order["state"] != "pending":
                     raise ResellError("Заказ не ожидает эту выдачу.")
+                if row["delivery"] == "native" and not self.dry:
+                    raise ResellError("Покупателю доступны данные товара в оплаченной сделке Playerok.")
             payload = unseal(row["payload"])
             audit(db, "payload_accessed", order_id or sku)
             return row["payload_kind"], payload, row["filename"]

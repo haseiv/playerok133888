@@ -1054,7 +1054,7 @@ def _panel_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔄 Обновить", callback_data="panel:menu")],
     ]
     if resell_panel.enabled:
-        rows.insert(-1, [InlineKeyboardButton(text="📦 Ресейл", callback_data="rm:d:home")])
+        rows.insert(-1, [InlineKeyboardButton(text="🛍 Магазин", callback_data="rm:d:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1701,10 +1701,10 @@ async def _handle_order(order: Order) -> None:
             if await resell_panel.paid_order(order, bot):
                 return
         except Exception as exc:
-            log.error("Resell: обработка сделки прервана (%s)", type(exc).__name__)
+            log.error("Магазин: обработка сделки прервана (%s)", type(exc).__name__)
             await bot.send_message(
                 resell_panel.owner,
-                f"Ресейл: сделка {order.id} требует проверки. Выдача приостановлена.",
+                f"Магазин: сделка {order.id} требует проверки. Выдача приостановлена.",
                 parse_mode=None,
             )
             return

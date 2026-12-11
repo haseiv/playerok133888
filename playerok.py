@@ -135,6 +135,7 @@ class Order:
     item_name: str     # Название лота
     chat_id: str | None
     buyer: str | None
+    item_slug: str | None = None
 
 
 @dataclass
@@ -632,6 +633,7 @@ class PlayerokMarket:
                         chat_id=(deal.chat.id if deal.chat else
                                  (event.chat.id if event.chat else None)),
                         buyer=deal.user.username if deal.user else None,
+                        item_slug=getattr(deal.item, "slug", None),
                     )
                     log.info("Playerok: оплачен лот %r (сделка %s)", order.item_name, order.id)
 

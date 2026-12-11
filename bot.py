@@ -26,6 +26,8 @@ from aiogram.types import (
 from config import cfg
 from db import Account, Deal, storage
 from playerok import IncomingMessage, Order, PlayerokMarket, _is_item_uuid
+from resell.service import managers as resell_managers
+from resell.telegram import ResellPanel
 from steam_guard import MaFile, MaFileError, seconds_left
 
 logging.basicConfig(
@@ -35,6 +37,8 @@ logging.basicConfig(
 log = logging.getLogger("bot")
 
 dp = Dispatcher(storage=MemoryStorage())
+resell_panel = ResellPanel()
+resell_panel.register(dp)
 bot: Bot
 
 
@@ -1040,7 +1044,7 @@ PAGE_SIZE = 8
 
 
 def _panel_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [InlineKeyboardButton(text="📦 Все аккаунты", callback_data="acc:all:0"),
          InlineKeyboardButton(text="📊 Склад", callback_data="panel:stock")],
         [InlineKeyboardButton(text="🕒 Аренды", callback_data="panel:rents"),
@@ -1048,7 +1052,10 @@ def _panel_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔗 Связки лотов", callback_data="panel:links")],
         [InlineKeyboardButton(text="📌 Авторелист", callback_data="panel:relist")],
         [InlineKeyboardButton(text="🔄 Обновить", callback_data="panel:menu")],
-    ])
+    ]
+    if resell_panel.enabled:
+        rows.insert(-1, [InlineKeyboardButton(text="📦 Ресейл", callback_data="rm:d:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _panel_text() -> str:
@@ -1689,6 +1696,19 @@ async def _handle_order(order: Order) -> None:
         log.info("Заказ %s уже обработан, пропускаю", order.id)
         return
 
+    if resell_panel.enabled:
+        try:
+            if await resell_panel.paid_order(order, bot):
+                return
+        except Exception as exc:
+            log.error("Resell: обработка сделки прервана (%s)", type(exc).__name__)
+            await bot.send_message(
+                resell_panel.owner,
+                f"Ресейл: сделка {order.id} требует проверки. Выдача приостановлена.",
+                parse_mode=None,
+            )
+            return
+
     product = await storage.resolve_product(order.item_id, order.item_name)
     if product is None:
         await notify_admins(
@@ -1950,6 +1970,7 @@ market: PlayerokMarket | None = None
 async def main() -> None:
     global bot, market
     cfg.validate()
+    resell_panel.init(*(await asyncio.to_thread(resell_managers, cfg.db_path, cfg.admin_ids)))
 
     bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await storage.connect()

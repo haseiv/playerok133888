@@ -8,7 +8,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 from cryptography.fernet import Fernet
 from PIL import Image
@@ -17,7 +17,6 @@ import bot
 import crypto
 from config import cfg
 from playerok import Order
-from resell.ai import AIProductGenerator
 from resell.inventory import archive_entries, seal, unseal
 from resell.listings import get_card
 from resell.pricing import ResellError
@@ -87,13 +86,14 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
         msg.bot.download = AsyncMock(side_effect=download)
         panel = ResellPanel()
         panel.init(1234, {"r": self.live, "d": m})
-        with patch.object(m.generator, "_request", AsyncMock()) as api:
+        with patch("aiohttp.ClientSession", side_effect=AssertionError("Unexpected network request")) as client:
             reply = await panel.submit(msg, m, "import", "")
             self.assertIn("добавлено: 100", reply)
-            api.assert_not_awaited()
+            client.assert_not_called()
         msg.answer_document.assert_awaited_once()
         expected = [f"RM-{i:06d}" for i in range(1, 101)]
-        self.assertEqual(0, len(panel.pending_cards(m)))
+        with m.db.session() as db:
+            self.assertEqual(100, db.execute("SELECT COUNT(*) FROM rm_listing").fetchone()[0])
         self.assertEqual(100, len(m.catalog.upload(content).duplicates))
         pictures = archive([(f"{sku}.png", photo()) for sku in expected[1:]])
         self.assertEqual(99, m.inventory.image_upload(pictures, "photos.zip"))
@@ -162,7 +162,6 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
         m = self.dry
         inputs = product("a", preview=True) + product("b", payload={"data.txt": "file"}, repeat=True)
         self.assertEqual(2, len(m.catalog.upload(archive(inputs)).added))
-        self.assertEqual([], await m.generator.generate(["RM-000001", "RM-000002"]))
         self.assertEqual((1, [("RM-000002", "Добавьте изображение.")]), m.listings.queue())
         m.inventory.image_upload(archive([("RM-000002.png", photo())]), "images.zip")
         self.assertEqual((2, []), m.listings.queue())
@@ -203,55 +202,32 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
         m.orders.refund("repeat-0", 90, 18)
         self.assertEqual(7000, m.analytics.report()["profit"])
 
-    async def test_structured_ai_never_sends_stock_keys_and_caches(self):
+    async def test_real_import_builds_local_draft_and_backfills_missing_cards(self):
         m = self.live
-
-        data = archive(product("test", preview=True, payload="VERY-SECRET-PAYLOAD",
-                               description="Подробный источник товара.\nЗапустите редактор.", instructions=[]))
-        self.assertEqual(1, len(m.catalog.upload(data).added))
-        sku = "RM-000001"
-        env = {"RESELL_AI_URL": "https://provider.invalid/v1", "RESELL_AI_MODEL": "test",
-               "RESELL_AI_KEY": "test-api-key", "RESELL_AI_INPUT_RUB_PER_M": "1000",
-               "RESELL_AI_OUTPUT_RUB_PER_M": "2000", "RESELL_AI_BUDGET_RUB": "100"}
-        result = {"style": "plain", "category": 0, "title_order": "category_last", "title_detail": 0,
-                  "description": [0], "characteristics": [0], "contents": [0],
-                  "benefits": [], "instructions": [],
-                  "extract": {"characteristics": [], "contents": [], "benefits": [], "instructions": [1]}}
-        data = {"usage": {"prompt_tokens": 200, "completion_tokens": 40},
-                "choices": [{"message": {"content": json.dumps(result)}}]}
-        response = AsyncMock()
-        response.status = 200
-        response.content.readexactly.side_effect = asyncio.IncompleteReadError(json.dumps(data).encode(), 65537)
-        session = AsyncMock()
-        session.__aenter__.return_value = session
-        session.post = MagicMock()
-        session.post.return_value.__aenter__.return_value = response
-        with patch.dict("os.environ", env | {"RESELL_AI_BUDGET_RUB": "0"}), patch(
-            "resell.ai.aiohttp.ClientSession", return_value=session
-        ):
-            self.assertIn("лимит", (await m.generator.generate([sku]))[0][1])
-            session.post.assert_not_called()
-        with patch.dict("os.environ", env), patch("resell.ai.aiohttp.ClientSession", return_value=session):
-            self.assertEqual([], await m.generator.generate([sku]))
-            self.assertEqual([], await m.generator.generate([sku]))
-        self.assertEqual(1, session.post.call_count)
-        self.assertNotIn("VERY-SECRET-PAYLOAD", str(session.post.call_args))
+        data = archive(product("existing", preview=True, payload="VERY-SECRET-PAYLOAD")
+                       + product("missing", preview=True, payload="NEW-KEY",
+                                 title="Подтверждённое название", categories=["Схемы", "Другое"],
+                                 description="Исходное описание. https://example.net",
+                                 instructions=["Откройте справку."]))
+        with patch("aiohttp.ClientSession", side_effect=AssertionError("Unexpected network request")) as client:
+            self.assertEqual(2, len(m.catalog.upload(data).added))
+            with m.db.session(write=True) as db:
+                original = get_card(db, "RM-000001")["card"]
+                saved = json.dumps(json.loads(original) | {"title": "Сохранённая ранее карточка"})
+                db.execute("UPDATE rm_listing SET card=? WHERE sku='RM-000001'", (saved,))
+                db.execute("DELETE FROM rm_listing WHERE sku='RM-000002'")
+            self.assertEqual((2, []), m.listings.queue())
+            client.assert_not_called()
         with m.db.session() as db:
-            row = get_card(db, sku)
-            card = json.loads(row["card"])
-            self.assertEqual("Гайды", card["category"])
-            self.assertIn("Формат UTF-8", card["title"])
-            self.assertIn("Подробный источник", card["description"])
-            self.assertEqual(["Запустите редактор."], card["instructions"])
-            self.assertEqual(28, db.execute("SELECT SUM(cost) FROM rm_ai_charge").fetchone()[0])
-        public = AIProductGenerator._public(json.loads(row["source"]))
-        with self.assertRaises(ResellError):
-            AIProductGenerator._render(public, result | {"contents": [99]})
-        with self.assertRaises(ResellError):
-            AIProductGenerator._render(public, result | {
-                "extract": result["extract"] | {"instructions": [99]}
-            })
-
+            self.assertEqual(saved, get_card(db, "RM-000001")["card"])
+            card = json.loads(get_card(db, "RM-000002")["card"])
+            self.assertEqual("Подтверждённое название", card["title"])
+            self.assertEqual("Схемы", card["category"])
+            self.assertIn("Исходное описание.", card["description"])
+            self.assertNotIn("example.net", card["description"])
+            self.assertEqual(["Формат UTF-8"], card["characteristics"])
+            self.assertEqual(["Откройте справку."], card["instructions"])
+            self.assertNotIn("NEW-KEY", repr(card))
 
     async def test_migration_preserves_stock_card_images_and_paid_order(self):
         path = Path(self.home.name) / "old.db"
@@ -304,6 +280,7 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
             "reply_markup"].inline_keyboard for button in row]
         self.assertIn("Импорт товаров", rendered)
         self.assertNotIn("Закупки", rendered)
+        self.assertNotIn("Генерация карточек", rendered)
 
 
 if __name__ == "__main__":

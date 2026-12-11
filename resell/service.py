@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .ai import AIProductGenerator
 from .analytics import Analytics
 from .inventory import InventoryManager
 from .listings import ListingManager
@@ -19,7 +18,6 @@ class ResellManager:
         self.db = Database(path)
         self.inventory = InventoryManager(self.db, scanner, key_hash_secret)
         self.catalog = CatalogImport(self.db, self.inventory, dry)
-        self.generator = AIProductGenerator(self.db, dry)
         self.listings = ListingManager(self.db)
         self.orders = OrderManager(self.db, dry)
         self.analytics = Analytics(self.db, timezone)

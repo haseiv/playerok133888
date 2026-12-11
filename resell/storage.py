@@ -11,7 +11,7 @@ from .pricing import ResellError
 SCHEMA = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
 STOCK_SCHEMA = Path(__file__).with_name("stock-v2.sql").read_text(encoding="utf-8")
 SCHEMA_VERSION = 2
-DEFAULTS = {"sale_fee_bps": 2000, "extra_cost": 0, "ai_budget": 0}
+DEFAULTS = {"sale_fee_bps": 2000, "extra_cost": 0}
 
 
 class Database:
@@ -102,7 +102,7 @@ def now():
 
 def settings(db):
     return DEFAULTS | {r["key"]: json.loads(r["value"]) for r in db.execute(
-        "SELECT * FROM rm_settings WHERE key IN ('sale_fee_bps','extra_cost','ai_budget','stopped')"
+        "SELECT * FROM rm_settings WHERE key IN ('sale_fee_bps','extra_cost','stopped')"
     )}
 
 

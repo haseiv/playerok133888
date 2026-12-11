@@ -22,7 +22,7 @@ from .validation import reference
 LOG = logging.getLogger(__name__)
 PAGE = 7
 SECTIONS = (
-    ("Импорт товаров", "in_import"), ("Генерация карточек", "generate"),
+    ("Импорт товаров", "in_import"),
     ("Загрузка изображений", "in_images"), ("Массовое изменение цен", "in_prices"),
     ("Очередь публикации", "queue"), ("Склад", "stock"),
     ("Заказы", "orders"), ("Статистика", "stats"),
@@ -173,23 +173,12 @@ class ResellPanel:
         if action == "template":
             await self.document(msg, import_template(), "shop-template-dry.zip")
             return
-        if action in {"generate", "prepare"}:
-            skus = await call(self.pending_cards, manager)
-            try:
-                for offset in range(0, len(skus), 100):
-                    await self.generate(msg, manager, skus[offset:offset + 100])
-                if action == "generate" and not skus:
-                    await msg.answer("У всех товаров уже есть карточки.", parse_mode=None)
-            except ResellError as exc:
-                await msg.answer(str(exc), parse_mode=None)
-            if action == "prepare":
-                count, rejected = await call(manager.listings.queue)
-                reasons = "\n".join(f"{sku} · {reason}" for sku, reason in rejected[:10])
-                await msg.answer(f"Готовых черновиков: {count}. Нужны правки: {len(rejected)}.\n{reasons}",
-                                 parse_mode=None)
-                action = "queue"
-            else:
-                action = "stock"
+        if action == "prepare":
+            count, rejected = await call(manager.listings.queue)
+            reasons = "\n".join(f"{sku} · {reason}" for sku, reason in rejected[:10])
+            await msg.answer(f"Готовых черновиков: {count}. Нужны правки: {len(rejected)}.\n{reasons}",
+                             parse_mode=None)
+            action = "queue"
         elif action in {"export", "export_sku"}:
             if action == "export_sku":
                 data, count = await call(manager.listings.export, 1, 0, arg)
@@ -293,11 +282,6 @@ class ResellPanel:
             await self.document(msg, report_csv(result), "shop-import.csv")
             summary = (f"На склад добавлено: {len(result.added)}. Пропущено дублей: {len(result.duplicates)}. "
                        f"Отклонено: {len(result.rejected)}.")
-            await msg.answer(summary, parse_mode=None)
-            try:
-                await self.generate(msg, manager, [sku for _, sku in result.added])
-            except ResellError as exc:
-                return summary + "\nДля генерации: " + str(exc)
             return summary
         if action == "images":
             file = msg.document or (msg.photo[-1] if msg.photo else None)
@@ -336,25 +320,6 @@ class ResellPanel:
         else:
             raise ResellError("Неизвестная операция.")
         return "Сохранено."
-
-    @staticmethod
-    def pending_cards(manager):
-        with manager.db.session() as db:
-            return [r[0] for r in db.execute("""
-                SELECT s.sku FROM rm_stock s LEFT JOIN rm_listing l ON l.sku=s.sku
-                WHERE l.card IS NULL ORDER BY s.sku
-            """)]
-
-    @staticmethod
-    async def generate(msg, manager, skus):
-        if not skus:
-            return
-        await msg.answer(f"Подготавливаю карточки: {len(skus)}.", parse_mode=None)
-        failures = await manager.generator.generate(skus)
-        text = f"Создано карточек: {len(skus) - len(failures)} из {len(skus)}."
-        if failures:
-            text += "\n" + "\n".join(f"{sku} · {reason}" for sku, reason in failures[:6])
-        await msg.answer(text, parse_mode=None)
 
     async def send_payload(self, msg, sku, kind, payload, name):
         if kind == "text":

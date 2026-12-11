@@ -7,13 +7,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from .cards import FACT_FIELDS, build_card
 from .inventory import IMAGE_EXT, MAX_BUNDLE, archive_entries, image_bytes
 from .pricing import ResellError, money
 from .storage import audit, require_running
 from .validation import clean
 
 
-FACT_FIELDS = ("characteristics", "contents", "benefits", "instructions")
 MAX_PRODUCTS = 100
 PREVIEW_NAMES = {"cover", "preview", "image"}
 
@@ -192,6 +192,8 @@ class CatalogImport:
                 sku = f"RM-{last_id:06d}"
                 self.inventory.insert(db, sku, item.source, item.cost, item.license_type,
                                       item.payload, item.kind, item.filename, item.digest)
+                card = json.dumps(build_card(item.source), ensure_ascii=False)
+                db.execute("INSERT INTO rm_listing(sku,card) VALUES (?,?)", (sku, card))
                 db.executemany("INSERT INTO rm_image VALUES (?,?,?,?)", [
                     (sku, slot, photo, hashlib.sha256(photo).hexdigest())
                     for slot, photo in enumerate(item.images, 1)

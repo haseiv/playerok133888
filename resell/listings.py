@@ -3,6 +3,7 @@ import json
 import zipfile
 from urllib.parse import unquote, urlsplit
 
+from .cards import build_card
 from .validation import clean, playerok_url
 from .pricing import PricingEngine, ResellError, money
 from .storage import audit, now, require_running, settings
@@ -73,6 +74,14 @@ class ListingManager:
     def queue(self):
         with self.database.session(write=True) as db:
             require_running(db)
+            missing = db.execute("""
+                SELECT s.sku,s.source FROM rm_stock s LEFT JOIN rm_listing l ON l.sku=s.sku
+                WHERE l.sku IS NULL
+            """)
+            db.executemany("INSERT INTO rm_listing(sku,card) VALUES (?,?)", [
+                (row["sku"], json.dumps(build_card(json.loads(row["source"])), ensure_ascii=False))
+                for row in missing
+            ])
             rows = db.execute(CARD_SQL + " WHERE l.lot_id IS NULL ORDER BY s.sku").fetchall()
             engine = PricingEngine(settings(db))
             count, rejected = 0, []
